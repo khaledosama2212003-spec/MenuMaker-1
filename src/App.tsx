@@ -19,6 +19,8 @@ import {
   apiFetchAllTemplateSettings,
   apiFetchFreshMenuByShortCode,
   apiFetchMenus,
+  apiGetAdminStatus,
+  apiLogoutAdmin,
   apiPermanentDeleteMenu,
   apiRestoreMenu,
   apiSaveMenu,
@@ -27,7 +29,6 @@ import {
   apiUpdateAdminPassword,
   apiUpdateMenuStatus,
   getAdminSessionToken,
-  setAdminSessionToken,
 } from './utils/apiClient';
 import { deleteImageFromCloudinaryAndDb } from './utils/cloudinary';
 import {
@@ -92,6 +93,9 @@ export default function App() {
   const [ownerUnlocked, setOwnerUnlocked] = useState<boolean>(() =>
     Boolean(getAdminSessionToken())
   );
+  const [checkingOwnerSession, setCheckingOwnerSession] = useState<boolean>(
+    () => !extractShortCodeFromLocation() && !getAdminSessionToken()
+  );
   const [clients, setClients] = useState<MenuData[]>(() => loadClientMenus(DEFAULT_MENU));
   const [trashedMenus, setTrashedMenus] = useState<TrashedMenuItem[]>(() =>
     loadTrashMenus()
@@ -140,6 +144,31 @@ export default function App() {
       // Ignore storage errors
     }
   }, [lang]);
+
+  // Keep Khaled logged in across reloads via signed HttpOnly session cookie
+  useEffect(() => {
+    if (customerShortCode) {
+      setCheckingOwnerSession(false);
+      return;
+    }
+    let active = true;
+    apiGetAdminStatus()
+      .then((status) => {
+        if (!active) return;
+        if (status.authenticated) {
+          setOwnerUnlocked(true);
+        }
+      })
+      .catch(() => {
+        // Ignore; gate will check status
+      })
+      .finally(() => {
+        if (active) setCheckingOwnerSession(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [customerShortCode]);
 
   // ALWAYS re-fetch menuStatus & menu fresh from database (no browser/SW cache)
   useEffect(() => {
@@ -848,7 +877,21 @@ export default function App() {
     );
   }
 
-  // OWNER PASSWORD GATE (server-verified Bearer session)
+  if (checkingOwnerSession) {
+    return (
+      <div
+        dir={lang === 'ar' ? 'rtl' : 'ltr'}
+        className="min-h-screen flex flex-col items-center justify-center p-6 text-center bg-slate-100 text-slate-700"
+      >
+        <UtensilsCrossed className="w-10 h-10 text-slate-400 mb-3 animate-pulse" />
+        <p className="text-sm font-bold">
+          {lang === 'ar' ? 'جاري التحقق من جلسة المالك...' : 'Verifying owner session...'}
+        </p>
+      </div>
+    );
+  }
+
+  // OWNER PASSWORD GATE (server-verified email + password session)
   if (!ownerUnlocked || !getAdminSessionToken()) {
     return (
       <OwnerAuthGate
@@ -966,7 +1009,7 @@ export default function App() {
   };
 
   const handleLockOwner = () => {
-    setAdminSessionToken(null);
+    void apiLogoutAdmin();
     setOwnerUnlocked(false);
   };
 

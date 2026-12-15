@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -11,14 +12,17 @@ import {
   Instagram,
   MapPin,
   MessageCircle,
+  Minus,
   Navigation,
   Palette,
   Phone,
+  Plus,
   Search,
   ShoppingBag,
   Smartphone,
   Star,
   Tag,
+  Trash2,
   Truck,
   Utensils,
   UtensilsCrossed,
@@ -28,6 +32,9 @@ import {
   CustomerThemeId,
   Language,
   MenuData,
+  MenuItem,
+  OrderPaymentMethod,
+  OrderType,
   SelectiveColorPartKey,
   TemplateSectionId,
   TemplateSettings,
@@ -44,6 +51,7 @@ import {
   buildTelHref,
   buildWhatsAppHref,
   extractGoogleMapsEmbedSrc,
+  formatWhatsAppNumber,
   isRestaurantOpenNow,
   normalizeExternalUrl,
 } from '../utils/phone';
@@ -60,8 +68,23 @@ import {
   resolveRestaurantVideoKey,
 } from '../utils/heroVideoStorage';
 import { useMenuPWA } from '../utils/menuPwa';
-import { apiTrackItemClick, apiTrackMenuView } from '../utils/apiClient';
+import {
+  apiSubmitOrder,
+  apiTrackItemClick,
+  apiTrackMenuView,
+} from '../utils/apiClient';
 import { normalizeGoogleReviewSlots } from './GoogleReviewsManager';
+
+interface CartEntry {
+  cartKey: string;
+  itemId: string;
+  nameAr: string;
+  nameEn: string;
+  price: number;
+  image?: string;
+  quantity: number;
+  notes?: string;
+}
 
 interface CustomerMenuViewProps {
   menu: MenuData;
@@ -375,6 +398,37 @@ function ActiveCustomerMenuView({
   const [showIosInstallModal, setShowIosInstallModal] = useState(false);
   const [showDesktopInstallModal, setShowDesktopInstallModal] = useState(false);
 
+  // Shopping Cart, Item Details Popup & WhatsApp Checkout State
+  const cartStorageKey = `menu_cart_${shortCode || 'default'}`;
+  const [cart, setCart] = useState<CartEntry[]>(() => {
+    if (typeof window === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem(cartStorageKey);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? (parsed as CartEntry[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [popupItem, setPopupItem] = useState<MenuItem | null>(null);
+  const [popupQty, setPopupQty] = useState(1);
+  const [popupNotes, setPopupNotes] = useState('');
+  const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
+
+  const [orderType, setOrderType] = useState<OrderType>('delivery');
+  const [customerName, setCustomerName] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [customerAddress, setCustomerAddress] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState<OrderPaymentMethod>('cash');
+  const [orderNotes, setOrderNotes] = useState('');
+  const [checkoutError, setCheckoutError] = useState<string | null>(null);
+  const [submittingOrder, setSubmittingOrder] = useState(false);
+  const [submittedOrderInfo, setSubmittedOrderInfo] = useState<{
+    orderId: string;
+    whatsappUrl: string;
+    total: number;
+  } | null>(null);
+
   const isPreviewMode =
     shortCode.startsWith('preview-') ||
     shortCode.startsWith('selective-live-') ||
@@ -398,24 +452,86 @@ function ActiveCustomerMenuView({
   const analyticsMenuKey = menu.shortCode || menu.id || shortCode;
 
   useEffect(() => {
+    if (isPreviewMode) return;
+    try {
+      localStorage.setItem(cartStorageKey, JSON.stringify(cart));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [cart, cartStorageKey, isPreviewMode]);
+
+  useEffect(() => {
     if (isPreviewMode || !analyticsMenuKey) return;
     if (viewTrackedKeyRef.current === analyticsMenuKey) return;
     viewTrackedKeyRef.current = analyticsMenuKey;
     void apiTrackMenuView(analyticsMenuKey);
   }, [isPreviewMode, analyticsMenuKey]);
 
-  const handleDishCardClick = (item: {
-    id: string;
-    nameAr: string;
-    nameEn: string;
-  }) => {
-    if (isPreviewMode || !analyticsMenuKey) return;
-    void apiTrackItemClick(analyticsMenuKey, {
-      itemId: item.id,
-      nameAr: item.nameAr,
-      nameEn: item.nameEn,
+  const handleDishCardClick = (item: MenuItem) => {
+    if (!isPreviewMode && analyticsMenuKey) {
+      void apiTrackItemClick(analyticsMenuKey, {
+        itemId: item.id,
+        nameAr: item.nameAr,
+        nameEn: item.nameEn,
+      });
+    }
+    setPopupItem(item);
+    setPopupQty(1);
+    setPopupNotes('');
+  };
+
+  const addItemToCart = (item: MenuItem, qty = 1, notes = '') => {
+    if (item.isAvailable === false) return;
+    const cleanNotes = notes.trim();
+    const cartKey = cleanNotes ? `${item.id}::${cleanNotes}` : item.id;
+    setCart((prev) => {
+      const existing = prev.find((c) => c.cartKey === cartKey);
+      if (existing) {
+        return prev.map((c) =>
+          c.cartKey === cartKey ? { ...c, quantity: c.quantity + qty } : c
+        );
+      }
+      return [
+        ...prev,
+        {
+          cartKey,
+          itemId: item.id,
+          nameAr: item.nameAr,
+          nameEn: item.nameEn,
+          price: Number(item.price) || 0,
+          image: item.image,
+          quantity: qty,
+          notes: cleanNotes || undefined,
+        },
+      ];
     });
   };
+
+  const updateCartItemQty = (cartKey: string, delta: number) => {
+    setCart((prev) =>
+      prev
+        .map((c) =>
+          c.cartKey === cartKey ? { ...c, quantity: c.quantity + delta } : c
+        )
+        .filter((c) => c.quantity > 0)
+    );
+  };
+
+  const getItemCartCount = (itemId: string): number =>
+    cart
+      .filter((c) => c.itemId === itemId)
+      .reduce((sum, c) => sum + c.quantity, 0);
+
+  const cartSummary = useMemo(() => {
+    const count = cart.reduce((sum, c) => sum + c.quantity, 0);
+    const subtotal = cart.reduce((sum, c) => sum + c.price * c.quantity, 0);
+    const deliveryFee =
+      orderType === 'delivery' && menu.deliveryFee && menu.deliveryFee > 0
+        ? Number(menu.deliveryFee)
+        : 0;
+    const total = subtotal + deliveryFee;
+    return { count, subtotal, deliveryFee, total };
+  }, [cart, orderType, menu.deliveryFee]);
 
   useEffect(() => {
     if (!highlightedPart || !rootPreviewRef.current) return;
@@ -1050,12 +1166,29 @@ function ActiveCustomerMenuView({
                       >
                         {name}
                       </h3>
-                      <p
-                        className="text-base font-extrabold tabular-nums"
-                        style={{ color: itemPriceColor }}
-                      >
-                        {item.price} {labels.currency}
-                      </p>
+                      <div className="flex items-center justify-between gap-2">
+                        <p
+                          className="text-base font-extrabold tabular-nums"
+                          style={{ color: itemPriceColor }}
+                        >
+                          {item.price} {labels.currency}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            addItemToCart(item, 1);
+                          }}
+                          aria-label={isRtl ? 'أضف للسلة' : 'Add to cart'}
+                          className="w-8 h-8 rounded-full flex items-center justify-center text-white shadow-xs cursor-pointer shrink-0 transition-transform active:scale-95"
+                          style={{
+                            backgroundColor: theme.buttonBg,
+                            color: theme.buttonText,
+                          }}
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -1137,21 +1270,38 @@ function ActiveCustomerMenuView({
                           {desc}
                         </p>
                       )}
-                      <div className="flex items-baseline gap-2 pt-0.5 tabular-nums">
-                        <span
-                          className="text-lg font-extrabold"
-                          style={{ color: itemPriceColor }}
-                        >
-                          {item.price} {labels.currency}
-                        </span>
-                        {item.oldPrice && item.oldPrice > item.price && (
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        <div className="flex items-baseline gap-2 tabular-nums">
                           <span
-                            className="text-xs line-through opacity-65"
-                            style={{ color: theme.textSecondary }}
+                            className="text-lg font-extrabold"
+                            style={{ color: itemPriceColor }}
                           >
-                            {item.oldPrice} {labels.currency}
+                            {item.price} {labels.currency}
                           </span>
-                        )}
+                          {item.oldPrice && item.oldPrice > item.price && (
+                            <span
+                              className="text-xs line-through opacity-65"
+                              style={{ color: theme.textSecondary }}
+                            >
+                              {item.oldPrice} {labels.currency}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            addItemToCart(item, 1);
+                          }}
+                          aria-label={isRtl ? 'أضف للسلة' : 'Add to cart'}
+                          className="w-8 h-8 rounded-full flex items-center justify-center shadow-xs cursor-pointer shrink-0 transition-transform active:scale-95"
+                          style={{
+                            backgroundColor: theme.buttonBg,
+                            color: theme.buttonText,
+                          }}
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -1399,6 +1549,43 @@ function ActiveCustomerMenuView({
                                     </span>
                                   )}
                                 </div>
+
+                                {!soldOut && (
+                                  <div
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="flex items-center gap-1.5 shrink-0"
+                                  >
+                                    {getItemCartCount(item.id) > 0 ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => addItemToCart(item, 1)}
+                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-extrabold shadow-xs cursor-pointer transition-transform active:scale-95"
+                                        style={{
+                                          backgroundColor: theme.buttonBg,
+                                          color: theme.buttonText,
+                                        }}
+                                      >
+                                        <Plus className="w-3.5 h-3.5" />
+                                        <span className="tabular-nums">
+                                          {getItemCartCount(item.id)}
+                                        </span>
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => addItemToCart(item, 1)}
+                                        aria-label={isRtl ? 'أضف للسلة' : 'Add to cart'}
+                                        className="w-9 h-9 rounded-full flex items-center justify-center shadow-xs cursor-pointer transition-transform active:scale-95"
+                                        style={{
+                                          backgroundColor: theme.buttonBg,
+                                          color: theme.buttonText,
+                                        }}
+                                      >
+                                        <Plus className="w-4 h-4" />
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
                               </div>
                             </div>
                           </article>
@@ -2218,9 +2405,9 @@ function ActiveCustomerMenuView({
       {/* Floating Social & Contact Action Buttons */}
       {hasFloatingSocials && (
         <div
-          className={`fixed bottom-4 ${
+          className={`fixed ${cartSummary.count > 0 ? 'bottom-20' : 'bottom-4'} ${
             isRtl ? 'left-3.5' : 'right-3.5'
-          } z-30 flex flex-col gap-2 no-print`}
+          } z-30 flex flex-col gap-2 no-print transition-all`}
         >
           {showWaIcon && directWhatsappUrl && (
             <a
@@ -2275,6 +2462,643 @@ function ActiveCustomerMenuView({
               <Phone className="w-4 h-4" />
             </a>
           )}
+        </div>
+      )}
+
+      {/* Sticky Bottom Cart Bar */}
+      {cartSummary.count > 0 && (
+        <div
+          className={`sticky bottom-3 z-40 px-4 mt-4 no-print ${
+            cartDrawerOpen ? 'hidden' : 'block'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setSubmittedOrderInfo(null);
+              setCheckoutError(null);
+              setCartDrawerOpen(true);
+            }}
+            className="w-full max-w-xl mx-auto rounded-2xl px-4 py-3.5 shadow-2xl flex items-center justify-between gap-3 cursor-pointer transition-transform active:scale-[0.99]"
+            style={{
+              backgroundColor: theme.buttonBg,
+              color: theme.buttonText,
+            }}
+          >
+            <div className="flex items-center gap-2.5">
+              <span className="px-2.5 py-1 rounded-xl bg-black/20 text-xs font-extrabold tabular-nums">
+                {cartSummary.count}
+              </span>
+              <span className="text-sm font-extrabold">
+                {isRtl ? 'عرض السلة وإتمام الطلب' : 'View Cart & Checkout'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 text-sm font-extrabold tabular-nums">
+              <span>
+                {cartSummary.subtotal} {labels.currency}
+              </span>
+              <ShoppingBag className="w-4 h-4 shrink-0" />
+            </div>
+          </button>
+        </div>
+      )}
+
+      {/* Item Details Popup */}
+      {popupItem && (() => {
+        const pName = isRtl
+          ? popupItem.nameAr || popupItem.nameEn
+          : popupItem.nameEn || popupItem.nameAr;
+        const pDesc = ((isRtl ? popupItem.descAr : popupItem.descEn) || '').trim();
+        const pImg = optimizeCloudinaryUrl(popupItem.image, 900);
+        const pSoldOut = popupItem.isAvailable === false;
+        const lineTotal = (Number(popupItem.price) || 0) * popupQty;
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 no-print"
+            onClick={() => setPopupItem(null)}
+          >
+            <div
+              role="dialog"
+              aria-label={pName}
+              className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-white text-slate-900 overflow-hidden shadow-2xl max-h-[90vh] flex flex-col"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="relative h-56 sm:h-64 w-full bg-slate-100 shrink-0">
+                {pImg ? (
+                  <img
+                    src={pImg}
+                    alt={pName}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center">
+                    <UtensilsCrossed className="w-12 h-12 text-slate-300" />
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPopupItem(null)}
+                  aria-label="إغلاق"
+                  className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/60 hover:bg-black/80 text-white flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 overflow-y-auto">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-xl font-extrabold text-slate-900">
+                      {pName}
+                    </h2>
+                    {pDesc && (
+                      <p className="mt-1 text-xs sm:text-sm text-slate-600 leading-relaxed">
+                        {pDesc}
+                      </p>
+                    )}
+                  </div>
+                  <span className="text-lg font-extrabold text-emerald-700 tabular-nums shrink-0">
+                    {popupItem.price} {labels.currency}
+                  </span>
+                </div>
+
+                {!pSoldOut && (
+                  <>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                        {isRtl
+                          ? 'ملاحظات على الصنف (اختياري)'
+                          : 'Item Notes (optional)'}
+                      </label>
+                      <input
+                        type="text"
+                        value={popupNotes}
+                        onChange={(e) => setPopupNotes(e.target.value)}
+                        placeholder={
+                          isRtl
+                            ? 'مثال: بدون بصل، صوص زيادة...'
+                            : 'e.g. No onions, extra sauce...'
+                        }
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 pt-1">
+                      <div className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-1">
+                        <button
+                          type="button"
+                          onClick={() => setPopupQty((q) => Math.max(1, q - 1))}
+                          className="w-9 h-9 rounded-lg bg-white hover:bg-slate-100 text-slate-900 flex items-center justify-center cursor-pointer shadow-xs"
+                        >
+                          <Minus className="w-4 h-4" />
+                        </button>
+                        <span className="w-8 text-center text-sm font-extrabold tabular-nums">
+                          {popupQty}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setPopupQty((q) => q + 1)}
+                          className="w-9 h-9 rounded-lg bg-white hover:bg-slate-100 text-slate-900 flex items-center justify-center cursor-pointer shadow-xs"
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          addItemToCart(popupItem, popupQty, popupNotes);
+                          setPopupItem(null);
+                        }}
+                        className="flex-1 h-11 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <ShoppingBag className="w-4 h-4 shrink-0" />
+                        <span>
+                          {isRtl ? 'أضف للسلة' : 'Add to Cart'} • {lineTotal}{' '}
+                          {labels.currency}
+                        </span>
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {pSoldOut && (
+                  <div className="rounded-xl bg-slate-100 text-slate-600 text-center py-3 text-xs font-extrabold">
+                    {labels.soldOut}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Cart & WhatsApp Checkout Drawer */}
+      {cartDrawerOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 no-print"
+          onClick={() => setCartDrawerOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-label={isRtl ? 'سلة الطلبات' : 'Order Cart'}
+            className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-white text-slate-900 shadow-2xl max-h-[92vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2">
+                <ShoppingBag className="w-5 h-5 text-emerald-600" />
+                <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
+                  {submittedOrderInfo
+                    ? isRtl
+                      ? 'تم إرسال طلبك على واتساب'
+                      : 'Order Sent via WhatsApp'
+                    : isRtl
+                    ? 'سلة الطلبات وإتمام الطلب'
+                    : 'Your Order Cart'}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCartDrawerOpen(false)}
+                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {submittedOrderInfo ? (
+              <div className="p-6 text-center space-y-5 overflow-y-auto">
+                <div className="w-16 h-16 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto">
+                  <CheckCircle2 className="w-9 h-9" />
+                </div>
+                <div className="space-y-1.5">
+                  <h3 className="text-xl font-extrabold text-slate-900">
+                    {isRtl ? 'تم إرسال طلبك على واتساب' : 'Order Sent on WhatsApp'}
+                  </h3>
+                  <p className="text-xs sm:text-sm text-slate-600">
+                    {isRtl
+                      ? 'تم حفظ طلبك بنجاح! اضغط على الزر بالأسفل لو لم يفتح الواتساب تلقائياً.'
+                      : 'Your order is saved! Tap below to continue on WhatsApp.'}
+                  </p>
+                  <p
+                    dir="ltr"
+                    className="inline-block px-3 py-1 rounded-lg bg-slate-100 text-xs font-mono font-bold text-slate-700"
+                  >
+                    #{submittedOrderInfo.orderId.slice(0, 12)} •{' '}
+                    {submittedOrderInfo.total} {labels.currency}
+                  </p>
+                </div>
+
+                <div className="space-y-2.5 pt-1">
+                  {submittedOrderInfo.whatsappUrl &&
+                    submittedOrderInfo.whatsappUrl !== '#' && (
+                      <a
+                        href={submittedOrderInfo.whatsappUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="w-full min-h-[48px] px-5 py-3 rounded-2xl bg-[#16A34A] hover:bg-[#15803D] text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-md"
+                      >
+                        <MessageCircle className="w-5 h-5 shrink-0" />
+                        <span>
+                          {isRtl ? 'متابعة على واتساب' : 'Continue on WhatsApp'}
+                        </span>
+                      </a>
+                    )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubmittedOrderInfo(null);
+                      setCartDrawerOpen(false);
+                    }}
+                    className="w-full min-h-[44px] px-5 py-2.5 rounded-2xl border border-slate-200 hover:bg-slate-50 text-slate-800 text-xs sm:text-sm font-extrabold cursor-pointer"
+                  >
+                    {isRtl ? 'طلب جديد' : 'Start New Order'}
+                  </button>
+                </div>
+              </div>
+            ) : cart.length === 0 ? (
+              <div className="p-10 text-center space-y-2">
+                <ShoppingBag className="w-10 h-10 text-slate-300 mx-auto" />
+                <p className="text-sm font-bold text-slate-600">
+                  {isRtl ? 'السلة فاضية حالياً' : 'Your cart is empty'}
+                </p>
+              </div>
+            ) : (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const cleanName = customerName.trim();
+                  const cleanPhone = customerPhone.trim();
+                  const cleanAddress = customerAddress.trim();
+
+                  if (!cleanName) {
+                    setCheckoutError(
+                      isRtl ? 'من فضلك اكتب اسمك' : 'Please enter your name'
+                    );
+                    return;
+                  }
+                  if (!cleanPhone) {
+                    setCheckoutError(
+                      isRtl
+                        ? 'من فضلك اكتب رقم موبايلك'
+                        : 'Please enter your phone number'
+                    );
+                    return;
+                  }
+                  if (orderType === 'delivery' && !cleanAddress) {
+                    setCheckoutError(
+                      isRtl
+                        ? 'من فضلك اكتب العنوان بالتفصيل للتوصيل'
+                        : 'Please enter your delivery address'
+                    );
+                    return;
+                  }
+
+                  setCheckoutError(null);
+                  setSubmittingOrder(true);
+                  try {
+                    const waDigits = formatWhatsAppNumber(effectiveWaNum);
+                    const typeLine =
+                      orderType === 'pickup' ? 'استلام من المطعم' : 'توصيل دليفري';
+                    const payLine =
+                      paymentMethod === 'vodafone_cash'
+                        ? 'فودافون كاش'
+                        : paymentMethod === 'instapay'
+                        ? 'إنستاباي'
+                        : 'كاش عند الاستلام';
+
+                    const itemsLines = cart
+                      .map((it, idx) => {
+                        const title = isRtl
+                          ? it.nameAr || it.nameEn
+                          : it.nameEn || it.nameAr;
+                        const notePart = it.notes ? ` (${it.notes})` : '';
+                        return `${idx + 1}. ${it.quantity}× ${title}${notePart} — ${
+                          it.price * it.quantity
+                        } جنيه`;
+                      })
+                      .join('\n');
+
+                    const messageParts = [
+                      `🍽️ *طلب جديد من منيو ${restaurantName}*`,
+                      `━━━━━━━━━━━━━━`,
+                      `👤 *الاسم:* ${cleanName}`,
+                      `📱 *الموبايل:* ${cleanPhone}`,
+                      `🚚 *نوع الطلب:* ${typeLine}`,
+                      ...(orderType === 'delivery'
+                        ? [`📍 *العنوان:* ${cleanAddress}`]
+                        : []),
+                      `💳 *طريقة الدفع:* ${payLine}`,
+                      `━━━━━━━━━━━━━━`,
+                      `🛒 *الأصناف:*`,
+                      itemsLines,
+                      `━━━━━━━━━━━━━━`,
+                      `💵 *المجموع:* ${cartSummary.subtotal} جنيه`,
+                      ...(cartSummary.deliveryFee > 0
+                        ? [`🛵 *التوصيل:* ${cartSummary.deliveryFee} جنيه`]
+                        : []),
+                      `✅ *الإجمالي الكلي:* ${cartSummary.total} جنيه`,
+                      ...(orderNotes.trim()
+                        ? [`📝 *ملاحظات:* ${orderNotes.trim()}`]
+                        : []),
+                    ];
+
+                    const draftMsg = messageParts.join('\n');
+                    const draftWaUrl = waDigits
+                      ? `https://wa.me/${waDigits}?text=${encodeURIComponent(
+                          draftMsg
+                        )}`
+                      : '#';
+
+                    const savedRes = await apiSubmitOrder({
+                      menuId: menu.id || shortCode,
+                      shortCode: menu.shortCode || shortCode,
+                      restaurantName,
+                      customerName: cleanName,
+                      customerPhone: cleanPhone,
+                      customerAddress: orderType === 'delivery' ? cleanAddress : '',
+                      orderType,
+                      paymentMethod,
+                      notes: orderNotes.trim(),
+                      deliveryFee: cartSummary.deliveryFee,
+                      whatsappUrl: draftWaUrl,
+                      items: cart.map((it) => ({
+                        itemId: it.itemId,
+                        nameAr: it.nameAr,
+                        nameEn: it.nameEn,
+                        quantity: it.quantity,
+                        unitPrice: it.price,
+                        notes: it.notes,
+                      })),
+                    });
+
+                    const finalOrderId =
+                      savedRes.order?.id || `ORD-${Date.now().toString(36).toUpperCase()}`;
+                    const finalWaMsg = `🔢 *رقم الطلب:* #${finalOrderId.slice(
+                      0,
+                      12
+                    )}\n${draftMsg}`;
+                    const finalWaUrl = waDigits
+                      ? `https://wa.me/${waDigits}?text=${encodeURIComponent(
+                          finalWaMsg
+                        )}`
+                      : '#';
+
+                    setCart([]);
+                    try {
+                      localStorage.removeItem(cartStorageKey);
+                    } catch {
+                      // Ignore
+                    }
+                    setSubmittedOrderInfo({
+                      orderId: finalOrderId,
+                      whatsappUrl: finalWaUrl,
+                      total: cartSummary.total,
+                    });
+
+                    if (finalWaUrl && finalWaUrl !== '#') {
+                      const anchor = document.createElement('a');
+                      anchor.href = finalWaUrl;
+                      anchor.target = '_blank';
+                      anchor.rel = 'noopener noreferrer';
+                      document.body.appendChild(anchor);
+                      anchor.click();
+                      document.body.removeChild(anchor);
+                    }
+                  } finally {
+                    setSubmittingOrder(false);
+                  }
+                }}
+                className="flex-1 overflow-y-auto p-5 space-y-4"
+              >
+                {/* Cart Items List */}
+                <div className="space-y-2.5">
+                  {cart.map((c) => {
+                    const cName = isRtl ? c.nameAr || c.nameEn : c.nameEn || c.nameAr;
+                    return (
+                      <div
+                        key={c.cartKey}
+                        className="rounded-2xl border border-slate-200 bg-slate-50 p-3 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs sm:text-sm font-extrabold text-slate-900 truncate">
+                            {cName}
+                          </p>
+                          {c.notes && (
+                            <p className="text-[11px] text-amber-700 font-semibold truncate">
+                              {c.notes}
+                            </p>
+                          )}
+                          <p className="text-xs font-bold text-emerald-700 tabular-nums mt-0.5">
+                            {c.price * c.quantity} {labels.currency}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => updateCartItemQty(c.cartKey, -1)}
+                            className="w-7 h-7 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-slate-700 cursor-pointer"
+                          >
+                            {c.quantity <= 1 ? (
+                              <Trash2 className="w-3.5 h-3.5 text-red-500" />
+                            ) : (
+                              <Minus className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <span className="w-6 text-center text-xs font-extrabold tabular-nums">
+                            {c.quantity}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => updateCartItemQty(c.cartKey, 1)}
+                            className="w-7 h-7 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-slate-700 cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Delivery vs Pickup */}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setOrderType('delivery')}
+                    className={`py-2.5 px-3 rounded-xl border text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                      orderType === 'delivery'
+                        ? 'bg-slate-900 border-slate-900 text-white'
+                        : 'bg-white border-slate-200 text-slate-700'
+                    }`}
+                  >
+                    <Truck className="w-4 h-4" />
+                    <span>{isRtl ? 'توصيل (دليفري)' : 'Delivery'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOrderType('pickup')}
+                    className={`py-2.5 px-3 rounded-xl border text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                      orderType === 'pickup'
+                        ? 'bg-slate-900 border-slate-900 text-white'
+                        : 'bg-white border-slate-200 text-slate-700'
+                    }`}
+                  >
+                    <ShoppingBag className="w-4 h-4" />
+                    <span>{isRtl ? 'استلام من المطعم' : 'Pickup'}</span>
+                  </button>
+                </div>
+
+                {/* Customer Details */}
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      {isRtl ? 'اكتب اسمك *' : 'Your Name *'}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={customerName}
+                      onChange={(e) => setCustomerName(e.target.value)}
+                      placeholder={isRtl ? 'اكتب اسمك' : 'Enter your name'}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      {isRtl ? 'رقم موبايلك *' : 'Phone Number *'}
+                    </label>
+                    <input
+                      type="tel"
+                      dir="ltr"
+                      required
+                      value={customerPhone}
+                      onChange={(e) => setCustomerPhone(e.target.value)}
+                      placeholder="01012345678"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
+                    />
+                  </div>
+
+                  {orderType === 'delivery' && (
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        {isRtl ? 'العنوان بالتفصيل *' : 'Delivery Address *'}
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={customerAddress}
+                        onChange={(e) => setCustomerAddress(e.target.value)}
+                        placeholder={
+                          isRtl
+                            ? 'الشارع، رقم العمارة، الدور، الشقة...'
+                            : 'Street, building, floor, apartment...'
+                        }
+                        className="w-full h-10 px-3 rounded-xl border border-slate-300 bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
+                      />
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                      {isRtl ? 'طريقة الدفع' : 'Payment Method'}
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: 'cash', ar: 'كاش', en: 'Cash' },
+                          { id: 'vodafone_cash', ar: 'فودافون كاش', en: 'Vodafone' },
+                          { id: 'instapay', ar: 'إنستاباي', en: 'InstaPay' },
+                        ] as const
+                      ).map((pm) => (
+                        <button
+                          key={pm.id}
+                          type="button"
+                          onClick={() => setPaymentMethod(pm.id)}
+                          className={`py-2 px-2 rounded-xl border text-[11px] font-extrabold cursor-pointer transition-colors ${
+                            paymentMethod === pm.id
+                              ? 'bg-emerald-600 border-emerald-600 text-white'
+                              : 'bg-white border-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {isRtl ? pm.ar : pm.en}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      {isRtl ? 'ملاحظات عامة (اختياري)' : 'Order Notes (optional)'}
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={orderNotes}
+                      onChange={(e) => setOrderNotes(e.target.value)}
+                      placeholder={
+                        isRtl
+                          ? 'أي تعليمات إضافية للمطعم أو الدليفري...'
+                          : 'Any extra instructions...'
+                      }
+                      className="w-full p-2.5 rounded-xl border border-slate-300 bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white resize-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Totals */}
+                <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 space-y-1.5 text-xs">
+                  <div className="flex items-center justify-between text-slate-600 font-bold">
+                    <span>{isRtl ? 'المجموع الفرعي' : 'Subtotal'}</span>
+                    <span className="tabular-nums">
+                      {cartSummary.subtotal} {labels.currency}
+                    </span>
+                  </div>
+                  {cartSummary.deliveryFee > 0 && (
+                    <div className="flex items-center justify-between text-slate-600 font-bold">
+                      <span>{labels.deliveryFee}</span>
+                      <span className="tabular-nums">
+                        {cartSummary.deliveryFee} {labels.currency}
+                      </span>
+                    </div>
+                  )}
+                  <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between text-sm font-extrabold text-slate-900">
+                    <span>{isRtl ? 'الإجمالي' : 'Total'}</span>
+                    <span className="tabular-nums text-emerald-700">
+                      {cartSummary.total} {labels.currency}
+                    </span>
+                  </div>
+                </div>
+
+                {checkoutError && (
+                  <p className="text-xs font-extrabold text-red-600 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                    {checkoutError}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={submittingOrder}
+                  className="w-full min-h-[48px] py-3 px-4 rounded-2xl bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 text-white text-sm font-extrabold flex items-center justify-center gap-2 shadow-md cursor-pointer"
+                >
+                  <MessageCircle className="w-5 h-5 shrink-0" />
+                  <span>
+                    {submittingOrder
+                      ? isRtl
+                        ? 'جاري تسجيل الطلب...'
+                        : 'Submitting order...'
+                      : isRtl
+                      ? 'اطلب عبر واتساب'
+                      : 'Order via WhatsApp'}
+                  </span>
+                </button>
+              </form>
+            )}
+          </div>
         </div>
       )}
 

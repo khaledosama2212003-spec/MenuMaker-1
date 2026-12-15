@@ -212,6 +212,55 @@ export interface MenuAnalyticsSummary {
   updatedAt?: string;
 }
 
+export type OrderStatus =
+  | 'new'
+  | 'confirmed'
+  | 'preparing'
+  | 'delivered'
+  | 'cancelled';
+
+export type OrderType = 'delivery' | 'pickup';
+
+export type OrderPaymentMethod = 'cash' | 'vodafone_cash' | 'instapay';
+
+export interface OrderItemRecord {
+  itemId: string;
+  nameAr: string;
+  nameEn: string;
+  quantity: number;
+  unitPrice: number;
+  notes?: string;
+  lineTotal: number;
+}
+
+export interface MenuOrder {
+  id: string;
+  orderNumber: string;
+  menuId: string;
+  shortCode: string;
+  restaurantName: string;
+  customerName: string;
+  customerPhone: string;
+  customerAddress: string;
+  orderType: OrderType;
+  paymentMethod: OrderPaymentMethod;
+  notes: string;
+  subtotal: number;
+  deliveryFee: number;
+  total: number;
+  status: OrderStatus;
+  items: OrderItemRecord[];
+  whatsappUrl: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OwnerAdminProfile {
+  name: string;
+  email: string;
+  role: 'owner' | 'admin';
+}
+
 export interface MenuData {
   id?: string;
   shortCode?: string;

@@ -179,6 +179,47 @@ export const TURSO_SCHEMA_STATEMENTS = [
     value TEXT NOT NULL DEFAULT '',
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
   )`,
+  `CREATE TABLE IF NOT EXISTS admins (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL DEFAULT 'Khaled',
+    role TEXT NOT NULL DEFAULT 'owner',
+    password_hash TEXT NOT NULL DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY,
+    order_number TEXT NOT NULL,
+    menu_id TEXT NOT NULL,
+    short_code TEXT NOT NULL DEFAULT '',
+    restaurant_name TEXT NOT NULL DEFAULT '',
+    customer_name TEXT NOT NULL,
+    customer_phone TEXT NOT NULL,
+    customer_address TEXT DEFAULT '',
+    order_type TEXT NOT NULL DEFAULT 'delivery',
+    payment_method TEXT NOT NULL DEFAULT 'cash',
+    notes TEXT DEFAULT '',
+    subtotal REAL NOT NULL DEFAULT 0,
+    delivery_fee REAL NOT NULL DEFAULT 0,
+    total REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'new',
+    items_json TEXT NOT NULL DEFAULT '[]',
+    whatsapp_url TEXT DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS order_items (
+    id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL,
+    item_id TEXT NOT NULL DEFAULT '',
+    name_ar TEXT NOT NULL DEFAULT '',
+    name_en TEXT NOT NULL DEFAULT '',
+    quantity INTEGER NOT NULL DEFAULT 1,
+    unit_price REAL NOT NULL DEFAULT 0,
+    notes TEXT DEFAULT '',
+    line_total REAL NOT NULL DEFAULT 0
+  )`,
 ];
 
 export async function ensureTursoSchema(force = false): Promise<Client | null> {
@@ -648,3 +689,177 @@ export async function tursoUpsertMenu(
   await client.batch(statements, 'write');
   return normalized;
 }
+
+export async function tursoGetOwnerAdmin(): Promise<{
+  id: string;
+  email: string;
+  name: string;
+  role: 'owner' | 'admin';
+  passwordHash: string;
+} | null> {
+  const client = await ensureTursoSchema();
+  if (!client) return null;
+  const res = await client.execute(
+    `SELECT id, email, name, role, password_hash FROM admins WHERE role = 'owner' LIMIT 1`
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  return {
+    id: String(row.id || 'owner'),
+    email: String(row.email || ''),
+    name: String(row.name || 'Khaled'),
+    role: row.role === 'admin' ? 'admin' : 'owner',
+    passwordHash: String(row.password_hash || ''),
+  };
+}
+
+export async function tursoUpsertOwnerAdmin(params: {
+  email: string;
+  name: string;
+  passwordHash: string;
+}): Promise<void> {
+  const client = await ensureTursoSchema();
+  if (!client) return;
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const safeName = params.name.trim() || 'Khaled';
+  const existing = await client.execute({
+    sql: `SELECT id FROM admins WHERE lower(email) = ? LIMIT 1`,
+    args: [normalizedEmail],
+  });
+  const targetId = existing.rows[0]?.id
+    ? String(existing.rows[0].id)
+    : 'owner-khaled';
+
+  await client.batch(
+    [
+      {
+        sql: `UPDATE admins SET role = 'admin', updated_at = CURRENT_TIMESTAMP WHERE lower(email) != ?`,
+        args: [normalizedEmail],
+      },
+      {
+        sql: `INSERT INTO admins (id, email, name, role, password_hash, updated_at)
+              VALUES (?, ?, ?, 'owner', ?, CURRENT_TIMESTAMP)
+              ON CONFLICT(email) DO UPDATE SET
+                name = excluded.name,
+                role = 'owner',
+                password_hash = CASE
+                  WHEN excluded.password_hash != '' THEN excluded.password_hash
+                  ELSE admins.password_hash
+                END,
+                updated_at = CURRENT_TIMESTAMP`,
+        args: [targetId, normalizedEmail, safeName, params.passwordHash],
+      },
+    ],
+    'write'
+  );
+}
+
+export async function tursoCreateOrder(order: any): Promise<any> {
+  const client = await ensureTursoSchema();
+  if (!client) return order;
+  const statements: Array<{ sql: string; args: any[] }> = [
+    {
+      sql: `INSERT INTO orders (
+              id, order_number, menu_id, short_code, restaurant_name,
+              customer_name, customer_phone, customer_address,
+              order_type, payment_method, notes, subtotal, delivery_fee, total,
+              status, items_json, whatsapp_url, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        order.id,
+        order.orderNumber,
+        order.menuId,
+        order.shortCode,
+        order.restaurantName,
+        order.customerName,
+        order.customerPhone,
+        order.customerAddress,
+        order.orderType,
+        order.paymentMethod,
+        order.notes,
+        Number(order.subtotal || 0),
+        Number(order.deliveryFee || 0),
+        Number(order.total || 0),
+        order.status,
+        JSON.stringify(order.items || []),
+        order.whatsappUrl || '',
+        order.createdAt,
+        order.updatedAt,
+      ],
+    },
+  ];
+  for (let i = 0; i < (order.items || []).length; i++) {
+    const it = order.items[i];
+    statements.push({
+      sql: `INSERT INTO order_items (id, order_id, item_id, name_ar, name_en, quantity, unit_price, notes, line_total)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        `${order.id}::${i + 1}`,
+        order.id,
+        it.itemId || '',
+        it.nameAr || '',
+        it.nameEn || '',
+        Number(it.quantity || 1),
+        Number(it.unitPrice || 0),
+        it.notes || '',
+        Number(it.lineTotal || 0),
+      ],
+    });
+  }
+  await client.batch(statements, 'write');
+  return order;
+}
+
+export async function tursoListOrders(): Promise<any[]> {
+  const client = await ensureTursoSchema();
+  if (!client) return [];
+  const res = await client.execute(
+    `SELECT * FROM orders ORDER BY created_at DESC LIMIT 300`
+  );
+  return res.rows.map((row) => {
+    let items: any[] = [];
+    try {
+      items = JSON.parse(String(row.items_json || '[]'));
+    } catch {
+      items = [];
+    }
+    return {
+      id: String(row.id || ''),
+      orderNumber: String(row.order_number || ''),
+      menuId: String(row.menu_id || ''),
+      shortCode: String(row.short_code || ''),
+      restaurantName: String(row.restaurant_name || ''),
+      customerName: String(row.customer_name || ''),
+      customerPhone: String(row.customer_phone || ''),
+      customerAddress: String(row.customer_address || ''),
+      orderType: row.order_type === 'pickup' ? 'pickup' : 'delivery',
+      paymentMethod:
+        row.payment_method === 'vodafone_cash' || row.payment_method === 'instapay'
+          ? row.payment_method
+          : 'cash',
+      notes: String(row.notes || ''),
+      subtotal: Number(row.subtotal || 0),
+      deliveryFee: Number(row.delivery_fee || 0),
+      total: Number(row.total || 0),
+      status: String(row.status || 'new'),
+      items: Array.isArray(items) ? items : [],
+      whatsappUrl: String(row.whatsapp_url || ''),
+      createdAt: String(row.created_at || ''),
+      updatedAt: String(row.updated_at || ''),
+    };
+  });
+}
+
+export async function tursoUpdateOrderStatus(
+  orderId: string,
+  status: string
+): Promise<boolean> {
+  const client = await ensureTursoSchema();
+  if (!client) return false;
+  const res = await client.execute({
+    sql: `UPDATE orders SET status = ?, updated_at = ? WHERE id = ? OR order_number = ?`,
+    args: [status, new Date().toISOString(), orderId, orderId],
+  });
+  return (res.rowsAffected || 0) > 0;
+}
+

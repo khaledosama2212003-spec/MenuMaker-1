@@ -1,7 +1,12 @@
 import {
   MenuAnalyticsSummary,
   MenuData,
+  MenuOrder,
   MenuStatus,
+  OrderPaymentMethod,
+  OrderStatus,
+  OrderType,
+  OwnerAdminProfile,
   TemplateSettings,
   TrashedMenuItem,
 } from '../types/menu';
@@ -42,7 +47,11 @@ export interface BackendHealthStatus {
 export interface AdminAuthStatus {
   configured: boolean;
   envPasswordSet: boolean;
+  envEmailSet?: boolean;
+  ownerEmailConfigured?: boolean;
   authenticated: boolean;
+  sessionToken?: string;
+  owner?: OwnerAdminProfile;
 }
 
 export interface BackupReminderStatus {
@@ -72,46 +81,85 @@ export async function apiGetHealth(): Promise<BackendHealthStatus> {
 
 export async function apiGetAdminStatus(): Promise<AdminAuthStatus> {
   const res = await fetch('/api/admin/status', {
+    credentials: 'include',
     headers: getAdminAuthHeaders(),
   });
   if (!res.ok) {
     throw new Error('Failed to check admin auth status');
   }
-  return (await res.json()) as AdminAuthStatus;
+  const data = (await res.json()) as AdminAuthStatus;
+  if (data.authenticated && data.sessionToken && !adminSessionToken) {
+    setAdminSessionToken(data.sessionToken);
+  }
+  return data;
 }
 
-export async function apiSetupAdminPassword(password: string): Promise<{
+export async function apiSetupAdminPassword(params: {
+  email: string;
+  password: string;
+  name?: string;
+}): Promise<{
   ok: boolean;
   token?: string;
+  owner?: OwnerAdminProfile;
   error?: string;
 }> {
   const res = await fetch('/api/admin/setup', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify(params),
   });
-  const data = (await res.json()) as { ok: boolean; token?: string; error?: string };
+  const data = (await res.json()) as {
+    ok: boolean;
+    token?: string;
+    owner?: OwnerAdminProfile;
+    error?: string;
+  };
   if (data.ok && data.token) {
     setAdminSessionToken(data.token);
   }
   return data;
 }
 
-export async function apiLoginAdmin(password: string): Promise<{
+export async function apiLoginAdmin(params: {
+  email: string;
+  password: string;
+}): Promise<{
   ok: boolean;
   token?: string;
+  owner?: OwnerAdminProfile;
   error?: string;
 }> {
   const res = await fetch('/api/admin/login', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify(params),
   });
-  const data = (await res.json()) as { ok: boolean; token?: string; error?: string };
+  const data = (await res.json()) as {
+    ok: boolean;
+    token?: string;
+    owner?: OwnerAdminProfile;
+    error?: string;
+  };
   if (data.ok && data.token) {
     setAdminSessionToken(data.token);
   }
   return data;
+}
+
+export async function apiLogoutAdmin(): Promise<void> {
+  setAdminSessionToken(null);
+  try {
+    await fetch('/api/admin/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+  } catch {
+    // Ignore logout network error
+  }
 }
 
 export async function apiUpdateAdminPassword(password: string): Promise<{
@@ -120,7 +168,11 @@ export async function apiUpdateAdminPassword(password: string): Promise<{
 }> {
   const res = await fetch('/api/admin/password', {
     method: 'POST',
-    headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+    credentials: 'include',
+    headers: getAdminAuthHeaders({
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+    }),
     body: JSON.stringify({ password }),
   });
   return (await res.json()) as { ok: boolean; error?: string };
@@ -480,4 +532,77 @@ export async function apiTranslateMenuText(params: {
     };
   }
 }
+
+export async function apiSubmitOrder(payload: {
+  menuId: string;
+  shortCode: string;
+  restaurantName: string;
+  customerName: string;
+  customerPhone: string;
+  customerAddress: string;
+  orderType: OrderType;
+  paymentMethod: OrderPaymentMethod;
+  notes: string;
+  deliveryFee: number;
+  whatsappUrl: string;
+  items: Array<{
+    itemId: string;
+    nameAr: string;
+    nameEn: string;
+    quantity: number;
+    unitPrice: number;
+    notes?: string;
+  }>;
+}): Promise<{ ok: boolean; order?: MenuOrder; error?: string }> {
+  try {
+    const res = await fetch('/api/orders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error || 'Failed to save order' };
+    }
+    return { ok: true, order: data.order as MenuOrder };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Network error saving order' };
+  }
+}
+
+export async function apiFetchOrders(): Promise<MenuOrder[]> {
+  try {
+    const res = await fetch(`/api/orders?_t=${Date.now()}`, {
+      cache: 'no-store',
+      credentials: 'include',
+      headers: getAdminAuthHeaders(),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.orders) ? (data.orders as MenuOrder[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function apiUpdateOrderStatus(
+  orderId: string,
+  status: OrderStatus
+): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/status`, {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: getAdminAuthHeaders({
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      }),
+      body: JSON.stringify({ status }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 

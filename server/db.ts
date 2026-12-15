@@ -5,14 +5,19 @@ import { Pool } from 'pg';
 import {
   ensureTursoSchema,
   isTursoConfigured,
+  tursoCreateOrder,
   tursoGetAdminCredential,
   tursoGetMenuByShortCode,
+  tursoGetOwnerAdmin,
   tursoGetSetting,
   tursoListMenus,
+  tursoListOrders,
   tursoSetAdminCredential,
   tursoSetSetting,
   tursoUpdateMenuStatus,
+  tursoUpdateOrderStatus,
   tursoUpsertMenu,
+  tursoUpsertOwnerAdmin,
 } from './turso.js';
 
 export type ServerMenuStatus = 'active' | 'paused' | 'closed';
@@ -242,6 +247,47 @@ const MIGRATION_STATEMENTS = [
     value TEXT NOT NULL DEFAULT '',
     updated_at TIMESTAMPTZ DEFAULT NOW()
   )`,
+  `CREATE TABLE IF NOT EXISTS admins (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL DEFAULT 'Khaled',
+    role TEXT NOT NULL DEFAULT 'owner',
+    password_hash TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+  )`,
+  `CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY,
+    order_number TEXT NOT NULL,
+    menu_id TEXT NOT NULL,
+    short_code TEXT NOT NULL DEFAULT '',
+    restaurant_name TEXT NOT NULL DEFAULT '',
+    customer_name TEXT NOT NULL,
+    customer_phone TEXT NOT NULL,
+    customer_address TEXT DEFAULT '',
+    order_type TEXT NOT NULL DEFAULT 'delivery',
+    payment_method TEXT NOT NULL DEFAULT 'cash',
+    notes TEXT DEFAULT '',
+    subtotal NUMERIC NOT NULL DEFAULT 0,
+    delivery_fee NUMERIC NOT NULL DEFAULT 0,
+    total NUMERIC NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'new',
+    items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    whatsapp_url TEXT DEFAULT '',
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+  )`,
+  `CREATE TABLE IF NOT EXISTS order_items (
+    id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL DEFAULT '',
+    name_ar TEXT NOT NULL DEFAULT '',
+    name_en TEXT NOT NULL DEFAULT '',
+    quantity INTEGER NOT NULL DEFAULT 1,
+    unit_price NUMERIC NOT NULL DEFAULT 0,
+    notes TEXT DEFAULT '',
+    line_total NUMERIC NOT NULL DEFAULT 0
+  )`,
 ];
 
 export async function ensureMigrated(): Promise<{
@@ -279,6 +325,14 @@ interface LocalStoreShape {
   images: Record<string, any>;
   siteSettings: Record<string, string>;
   adminCredentials: Record<string, string>;
+  admins?: Array<{
+    id: string;
+    email: string;
+    name: string;
+    role: 'owner' | 'admin';
+    passwordHash: string;
+  }>;
+  orders?: ServerOrderRecord[];
 }
 
 function getLocalStorePath(): string {
@@ -302,6 +356,8 @@ export function readLocalStore(): LocalStoreShape {
         images: {},
         siteSettings: {},
         adminCredentials: {},
+        admins: [],
+        orders: [],
       };
     }
     const raw = fs.readFileSync(file, 'utf-8');
@@ -313,6 +369,8 @@ export function readLocalStore(): LocalStoreShape {
       images: parsed.images || {},
       siteSettings: parsed.siteSettings || {},
       adminCredentials: parsed.adminCredentials || {},
+      admins: Array.isArray(parsed.admins) ? parsed.admins : [],
+      orders: Array.isArray(parsed.orders) ? parsed.orders : [],
     };
   } catch {
     return {
@@ -322,6 +380,8 @@ export function readLocalStore(): LocalStoreShape {
       images: {},
       siteSettings: {},
       adminCredentials: {},
+      admins: [],
+      orders: [],
     };
   }
 }
@@ -1371,4 +1431,294 @@ export async function dbTrackMenuAnalyticsEvent(
   }
   return current;
 }
+
+export interface ServerAdminRecord {
+  id: string;
+  email: string;
+  name: string;
+  role: 'owner' | 'admin';
+  passwordHash: string;
+}
+
+export async function dbGetOwnerAdmin(): Promise<ServerAdminRecord | null> {
+  if (isTursoConfigured()) {
+    return tursoGetOwnerAdmin();
+  }
+  const pool = getPool();
+  if (!pool) {
+    const store = readLocalStore();
+    return (store.admins || []).find((a) => a.role === 'owner') || null;
+  }
+  await ensureMigrated();
+  const res = await pool.query(
+    `SELECT id, email, name, role, password_hash FROM admins WHERE role = 'owner' LIMIT 1`
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name || 'Khaled',
+    role: row.role === 'admin' ? 'admin' : 'owner',
+    passwordHash: row.password_hash || '',
+  };
+}
+
+export async function dbUpsertOwnerAdmin(params: {
+  email: string;
+  name?: string;
+  passwordHash: string;
+}): Promise<void> {
+  const email = params.email.trim().toLowerCase();
+  const name = (params.name || 'Khaled').trim() || 'Khaled';
+  if (!email) return;
+
+  if (isTursoConfigured()) {
+    await tursoUpsertOwnerAdmin({
+      email,
+      name,
+      passwordHash: params.passwordHash,
+    });
+    return;
+  }
+
+  const pool = getPool();
+  if (!pool) {
+    const store = readLocalStore();
+    const list = (store.admins || []).map((a) => ({
+      ...a,
+      role: a.email.toLowerCase() === email ? ('owner' as const) : ('admin' as const),
+    }));
+    const idx = list.findIndex((a) => a.email.toLowerCase() === email);
+    if (idx >= 0) {
+      list[idx] = {
+        ...list[idx],
+        name,
+        role: 'owner',
+        passwordHash: params.passwordHash || list[idx].passwordHash,
+      };
+    } else {
+      list.push({
+        id: 'owner-khaled',
+        email,
+        name,
+        role: 'owner',
+        passwordHash: params.passwordHash,
+      });
+    }
+    store.admins = list;
+    writeLocalStore(store);
+    return;
+  }
+
+  await ensureMigrated();
+  await pool.query(
+    `UPDATE admins SET role = 'admin', updated_at = NOW() WHERE lower(email) != $1`,
+    [email]
+  );
+  await pool.query(
+    `INSERT INTO admins (id, email, name, role, password_hash, updated_at)
+     VALUES ($1, $2, $3, 'owner', $4, NOW())
+     ON CONFLICT (email) DO UPDATE SET
+       name = EXCLUDED.name,
+       role = 'owner',
+       password_hash = CASE
+         WHEN EXCLUDED.password_hash != '' THEN EXCLUDED.password_hash
+         ELSE admins.password_hash
+       END,
+       updated_at = NOW()`,
+    ['owner-khaled', email, name, params.passwordHash]
+  );
+}
+
+export type ServerOrderStatus =
+  | 'new'
+  | 'confirmed'
+  | 'preparing'
+  | 'delivered'
+  | 'cancelled';
+
+export interface ServerOrderItemRecord {
+  itemId: string;
+  nameAr: string;
+  nameEn: string;
+  quantity: number;
+  unitPrice: number;
+  notes?: string;
+  lineTotal: number;
+}
+
+export interface ServerOrderRecord {
+  id: string;
+  orderNumber: string;
+  menuId: string;
+  shortCode: string;
+  restaurantName: string;
+  customerName: string;
+  customerPhone: string;
+  customerAddress: string;
+  orderType: 'delivery' | 'pickup';
+  paymentMethod: 'cash' | 'vodafone_cash' | 'instapay';
+  notes: string;
+  subtotal: number;
+  deliveryFee: number;
+  total: number;
+  status: ServerOrderStatus;
+  items: ServerOrderItemRecord[];
+  whatsappUrl: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export async function dbCreateOrder(
+  order: ServerOrderRecord
+): Promise<ServerOrderRecord> {
+  if (isTursoConfigured()) {
+    return tursoCreateOrder(order);
+  }
+  const pool = getPool();
+  if (!pool) {
+    const store = readLocalStore();
+    store.orders = [order, ...(store.orders || [])].slice(0, 500);
+    writeLocalStore(store);
+    return order;
+  }
+  await ensureMigrated();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      `INSERT INTO orders (
+         id, order_number, menu_id, short_code, restaurant_name,
+         customer_name, customer_phone, customer_address,
+         order_type, payment_method, notes, subtotal, delivery_fee, total,
+         status, items_json, whatsapp_url, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19)`,
+      [
+        order.id,
+        order.orderNumber,
+        order.menuId,
+        order.shortCode,
+        order.restaurantName,
+        order.customerName,
+        order.customerPhone,
+        order.customerAddress,
+        order.orderType,
+        order.paymentMethod,
+        order.notes,
+        order.subtotal,
+        order.deliveryFee,
+        order.total,
+        order.status,
+        JSON.stringify(order.items),
+        order.whatsappUrl,
+        order.createdAt,
+        order.updatedAt,
+      ]
+    );
+    for (let i = 0; i < order.items.length; i++) {
+      const it = order.items[i];
+      await client.query(
+        `INSERT INTO order_items (id, order_id, item_id, name_ar, name_en, quantity, unit_price, notes, line_total)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [
+          `${order.id}::${i + 1}`,
+          order.id,
+          it.itemId,
+          it.nameAr,
+          it.nameEn,
+          it.quantity,
+          it.unitPrice,
+          it.notes || '',
+          it.lineTotal,
+        ]
+      );
+    }
+    await client.query('COMMIT');
+    return order;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function dbListOrders(): Promise<ServerOrderRecord[]> {
+  if (isTursoConfigured()) {
+    return tursoListOrders();
+  }
+  const pool = getPool();
+  if (!pool) {
+    const store = readLocalStore();
+    return (store.orders || []).slice().sort((a, b) =>
+      String(b.createdAt).localeCompare(String(a.createdAt))
+    );
+  }
+  await ensureMigrated();
+  const res = await pool.query(
+    `SELECT * FROM orders ORDER BY created_at DESC LIMIT 300`
+  );
+  return res.rows.map((row) => ({
+    id: row.id,
+    orderNumber: row.order_number,
+    menuId: row.menu_id,
+    shortCode: row.short_code || '',
+    restaurantName: row.restaurant_name || '',
+    customerName: row.customer_name || '',
+    customerPhone: row.customer_phone || '',
+    customerAddress: row.customer_address || '',
+    orderType: row.order_type === 'pickup' ? 'pickup' : 'delivery',
+    paymentMethod:
+      row.payment_method === 'vodafone_cash' || row.payment_method === 'instapay'
+        ? row.payment_method
+        : 'cash',
+    notes: row.notes || '',
+    subtotal: Number(row.subtotal || 0),
+    deliveryFee: Number(row.delivery_fee || 0),
+    total: Number(row.total || 0),
+    status: (row.status || 'new') as ServerOrderStatus,
+    items: Array.isArray(row.items_json) ? row.items_json : [],
+    whatsappUrl: row.whatsapp_url || '',
+    createdAt:
+      row.created_at instanceof Date
+        ? row.created_at.toISOString()
+        : String(row.created_at || ''),
+    updatedAt:
+      row.updated_at instanceof Date
+        ? row.updated_at.toISOString()
+        : String(row.updated_at || ''),
+  }));
+}
+
+export async function dbUpdateOrderStatus(
+  orderId: string,
+  status: ServerOrderStatus
+): Promise<boolean> {
+  if (isTursoConfigured()) {
+    return tursoUpdateOrderStatus(orderId, status);
+  }
+  const pool = getPool();
+  if (!pool) {
+    const store = readLocalStore();
+    const list = store.orders || [];
+    let found = false;
+    store.orders = list.map((o) => {
+      if (o.id === orderId || o.orderNumber === orderId) {
+        found = true;
+        return { ...o, status, updatedAt: new Date().toISOString() };
+      }
+      return o;
+    });
+    if (found) writeLocalStore(store);
+    return found;
+  }
+  await ensureMigrated();
+  const res = await pool.query(
+    `UPDATE orders SET status = $1, updated_at = NOW() WHERE id = $2 OR order_number = $2`,
+    [status, orderId]
+  );
+  return (res.rowCount || 0) > 0;
+}
+
 
