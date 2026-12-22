@@ -45,6 +45,7 @@ import {
   MenuItem,
   MenuLanguageMode,
   MenuStatus,
+  ProductSize,
   SocialLinksConfig,
   ThemeId,
   resolveMenuStatus,
@@ -79,6 +80,7 @@ import {
   saveHeroVideoBlob,
   uploadHeroVideoToR2,
 } from '../utils/heroVideoStorage';
+import { apiFetchOrderedSizeIds } from '../utils/apiClient';
 import { LanguageSwitch } from './LanguageSwitch';
 
 interface ControlPanelProps {
@@ -187,6 +189,25 @@ export function ControlPanel({
   useEffect(() => {
     setSelectedMenuStatus(resolveMenuStatus(menu));
   }, [menu.id, menu.shortCode, menu.menuStatus, menu.isActive]);
+
+  // Track which product size IDs are already used in past orders (deletion forbidden)
+  const [orderedSizeIds, setOrderedSizeIds] = useState<Set<string>>(new Set());
+  const [sizeFeedback, setSizeFeedback] = useState<Record<string, string>>({});
+  const [photoUploadError, setPhotoUploadError] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    let active = true;
+    apiFetchOrderedSizeIds()
+      .then((ids) => {
+        if (active) setOrderedSizeIds(new Set(ids));
+      })
+      .catch(() => {
+        // Ignore non-blocking fetch error
+      });
+    return () => {
+      active = false;
+    };
+  }, [menu.id, menu.shortCode]);
 
   const handleSaveMenuStatusClick = async () => {
     setSavingMenuStatus(true);
@@ -625,50 +646,100 @@ export function ControlPanel({
       .find((c) => c.id === catId)
       ?.items.find((it) => it.id === itemId);
     if (!currentItem) return;
+    // Keep existing sizes preserved even when toggled OFF
     let sizes = currentItem.sizes || [];
     if (hasSizes && sizes.length === 0) {
+      const base = Number(currentItem.price) || 100;
       sizes = [
-        { id: `sz-${Date.now()}-1`, name: 'صغير', price: currentItem.price || 100, isActive: true, isDefault: true, sortOrder: 0 },
-        { id: `sz-${Date.now()}-2`, name: 'وسط', price: (currentItem.price || 100) + 30, isActive: true, isDefault: false, sortOrder: 1 },
-        { id: `sz-${Date.now()}-3`, name: 'كبير', price: (currentItem.price || 100) + 60, isActive: true, isDefault: false, sortOrder: 2 },
+        { id: `sz-${Date.now()}-1`, name: 'صغير', price: base, isActive: true, isDefault: true, sortOrder: 0 },
+        { id: `sz-${Date.now()}-2`, name: 'وسط', price: base + 30, isActive: true, isDefault: false, sortOrder: 1 },
+        { id: `sz-${Date.now()}-3`, name: 'كبير', price: base + 60, isActive: true, isDefault: false, sortOrder: 2 },
       ];
     }
+    setSizeFeedback((prev) => ({ ...prev, [itemId]: '' }));
     handleUpdateItem(catId, itemId, { hasSizes, sizes });
   };
 
-  const handleAddSizeToItem = (catId: string, itemId: string) => {
+  const handleAddSizeToItem = (catId: string, itemId: string, presetName?: string) => {
     const currentItem = menu.categories
       .find((c) => c.id === catId)
       ?.items.find((it) => it.id === itemId);
     if (!currentItem) return;
     const sizes = [...(currentItem.sizes || [])];
+    const targetName = (presetName || '').trim();
+    if (
+      targetName &&
+      sizes.some((s) => (s.name || '').trim().toLowerCase() === targetName.toLowerCase())
+    ) {
+      setSizeFeedback((prev) => ({
+        ...prev,
+        [itemId]: isRtl
+          ? `الحجم "${targetName}" موجود بالفعل في هذا الصنف`
+          : `Size "${targetName}" already exists`,
+      }));
+      return;
+    }
     const newSize: ProductSize = {
       id: `sz-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name: 'حجم جديد',
-      price: currentItem.price || 120,
+      name: targetName || (isRtl ? 'حجم جديد' : 'New Size'),
+      price: Number(currentItem.price) > 0 ? Number(currentItem.price) : 100,
       isActive: true,
-      isDefault: sizes.length === 0,
+      isDefault: sizes.filter((s) => s.isActive !== false).length === 0,
       sortOrder: sizes.length,
     };
     sizes.push(newSize);
+    setSizeFeedback((prev) => ({ ...prev, [itemId]: '' }));
     handleUpdateItem(catId, itemId, { sizes, hasSizes: true });
   };
 
-  const handleUpdateItemSize = (catId: string, itemId: string, sizeId: string, patch: Partial<ProductSize>) => {
+  const handleUpdateItemSize = (
+    catId: string,
+    itemId: string,
+    sizeId: string,
+    patch: Partial<ProductSize>
+  ) => {
     const currentItem = menu.categories
       .find((c) => c.id === catId)
       ?.items.find((it) => it.id === itemId);
     if (!currentItem) return;
-    const sizes = (currentItem.sizes || []).map((s) => {
+    let sizes = (currentItem.sizes || []).map((s) => {
       if (s.id === sizeId) {
-        return { ...s, ...patch };
+        const next = { ...s, ...patch };
+        if (patch.isActive === false) next.isDefault = false;
+        return next;
       }
       if (patch.isDefault) {
         return { ...s, isDefault: false };
       }
       return s;
     });
+    // Ensure there is always one active default size when active sizes exist
+    const activeSizes = sizes.filter((s) => s.isActive !== false);
+    if (activeSizes.length > 0 && !activeSizes.some((s) => s.isDefault)) {
+      const firstActiveId = activeSizes[0].id;
+      sizes = sizes.map((s) => ({ ...s, isDefault: s.id === firstActiveId }));
+    }
+    setSizeFeedback((prev) => ({ ...prev, [itemId]: '' }));
     handleUpdateItem(catId, itemId, { sizes });
+  };
+
+  const handleMoveItemSize = (
+    catId: string,
+    itemId: string,
+    index: number,
+    direction: -1 | 1
+  ) => {
+    const currentItem = menu.categories
+      .find((c) => c.id === catId)
+      ?.items.find((it) => it.id === itemId);
+    if (!currentItem) return;
+    const sizes = [...(currentItem.sizes || [])];
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= sizes.length) return;
+    const [moved] = sizes.splice(index, 1);
+    sizes.splice(targetIdx, 0, moved);
+    const reindexed = sizes.map((s, idx) => ({ ...s, sortOrder: idx }));
+    handleUpdateItem(catId, itemId, { sizes: reindexed });
   };
 
   const handleDeleteItemSize = (catId: string, itemId: string, sizeId: string) => {
@@ -676,8 +747,28 @@ export function ControlPanel({
       .find((c) => c.id === catId)
       ?.items.find((it) => it.id === itemId);
     if (!currentItem) return;
-    const sizes = (currentItem.sizes || []).filter((s) => s.id !== sizeId);
-    handleUpdateItem(catId, itemId, { sizes, hasSizes: sizes.length > 0 ? currentItem.hasSizes : false });
+    if (orderedSizeIds.has(sizeId)) {
+      setSizeFeedback((prev) => ({
+        ...prev,
+        [itemId]: isRtl
+          ? 'ممنوع حذف هذا الحجم لأنه مستخدم في طلبات سابقة — قم بإيقافه بدلاً من حذفه.'
+          : 'This size cannot be deleted because it has past orders — disable it instead.',
+      }));
+      return;
+    }
+    let sizes = (currentItem.sizes || [])
+      .filter((s) => s.id !== sizeId)
+      .map((s, idx) => ({ ...s, sortOrder: idx }));
+    const activeSizes = sizes.filter((s) => s.isActive !== false);
+    if (activeSizes.length > 0 && !activeSizes.some((s) => s.isDefault)) {
+      const firstActiveId = activeSizes[0].id;
+      sizes = sizes.map((s) => ({ ...s, isDefault: s.id === firstActiveId }));
+    }
+    setSizeFeedback((prev) => ({ ...prev, [itemId]: '' }));
+    handleUpdateItem(catId, itemId, {
+      sizes,
+      hasSizes: sizes.length > 0 ? currentItem.hasSizes : false,
+    });
   };
 
   const handleItemPhotoUpload = async (
@@ -687,6 +778,23 @@ export function ControlPanel({
   ) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setPhotoUploadError((prev) => ({ ...prev, [itemId]: '' }));
+    if (!file.type.startsWith('image/')) {
+      setPhotoUploadError((prev) => ({
+        ...prev,
+        [itemId]: isRtl ? 'يرجى اختيار ملف صورة صالح فقط' : 'Please select a valid image file',
+      }));
+      e.target.value = '';
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setPhotoUploadError((prev) => ({
+        ...prev,
+        [itemId]: isRtl ? 'حجم الصورة يتجاوز الحد المسموح (10 ميجابايت)' : 'Image exceeds 10MB limit',
+      }));
+      e.target.value = '';
+      return;
+    }
     setEnhancingItemIds((prev) => ({ ...prev, [itemId]: true }));
     try {
       const result = await fixProductImage(file);
@@ -711,7 +819,13 @@ export function ControlPanel({
           imageSizeKb: result.sizeKb,
           isEnhanced: true,
         });
-      } catch {
+      } catch (uploadErr: any) {
+        setPhotoUploadError((prev) => ({
+          ...prev,
+          [itemId]: isRtl
+            ? `تعذر رفع الصورة للسحابة — تم حفظ نسخة محلية مؤقتة (${uploadErr?.message || 'تحقق من الاتصال'})`
+            : `Cloud upload failed — saved local preview (${uploadErr?.message || 'check connection'})`,
+        }));
         if (result.fixedDataUrl) {
           handleUpdateItem(catId, itemId, {
             image: result.fixedDataUrl,
@@ -721,6 +835,13 @@ export function ControlPanel({
           });
         }
       }
+    } catch (err: any) {
+      setPhotoUploadError((prev) => ({
+        ...prev,
+        [itemId]: isRtl
+          ? `فشلت معالجة الصورة: ${err?.message || 'حاول بصورة أخرى'}`
+          : `Failed to process image: ${err?.message || 'try another file'}`,
+      }));
     } finally {
       setEnhancingItemIds((prev) => ({ ...prev, [itemId]: false }));
       e.target.value = '';
@@ -2806,86 +2927,11 @@ export function ControlPanel({
                                         </button>
                                       )}
                                     </div>
-
-                               <div className="mt-3 pt-3 border-t border-slate-100 space-y-2.5">
-                                 <label className="flex items-center gap-2 cursor-pointer select-none">
-                                   <input
-                                     type="checkbox"
-                                     checked={!!item.hasSizes}
-                                     onChange={(e) => handleToggleItemSizes(cat.id, item.id, e.target.checked)}
-                                     className="w-4 h-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
-                                   />
-                                   <span className="text-xs font-bold text-slate-800">
-                                     {isRtl ? 'الصنف ده ليه أحجام مختلفة (مثل صغير، وسط، كبير)' : 'Product has different sizes'}
-                                   </span>
-                                 </label>
-
-                                 {item.hasSizes && (
-                                   <div className="space-y-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
-                                     <div className="flex items-center justify-between">
-                                       <span className="text-xs font-bold text-slate-700">
-                                         {isRtl ? 'أحجام الصنف وأسعارها:' : 'Product Sizes & Prices:'}
-                                       </span>
-                                       <button
-                                         type="button"
-                                         onClick={() => handleAddSizeToItem(cat.id, item.id)}
-                                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-bold hover:bg-slate-800 cursor-pointer"
-                                       >
-                                         <Plus className="w-3 h-3" />
-                                         <span>{isRtl ? 'إضافة حجم' : 'Add Size'}</span>
-                                       </button>
-                                     </div>
-
-                                     <div className="space-y-2">
-                                       {(item.sizes || []).map((sz) => (
-                                         <div key={sz.id} className="flex items-center gap-2 bg-white p-2 rounded-lg border border-slate-200">
-                                           <input
-                                             type="text"
-                                             dir={isRtl ? 'rtl' : 'ltr'}
-                                             value={sz.name}
-                                             onChange={(e) => handleUpdateItemSize(cat.id, item.id, sz.id, { name: e.target.value })}
-                                             placeholder={isRtl ? 'اسم الحجم (مثال: كبير)' : 'Size name'}
-                                             className="flex-1 h-8 px-2 rounded-md border border-slate-200 text-xs font-bold focus:outline-none focus:ring-1 focus:ring-slate-900"
-                                           />
-                                           <div className="flex items-center gap-1 shrink-0">
-                                             <input
-                                               type="number"
-                                               min={0}
-                                               dir="ltr"
-                                               value={sz.price}
-                                               onChange={(e) => handleUpdateItemSize(cat.id, item.id, sz.id, { price: Math.max(0, Number(e.target.value) || 0) })}
-                                               placeholder="السعر"
-                                               className="w-20 h-8 px-2 rounded-md border border-slate-200 text-xs font-bold tabular-nums focus:outline-none focus:ring-1 focus:ring-slate-900"
-                                             />
-                                             <span className="text-[11px] font-bold text-slate-500">{labels.currency}</span>
-                                           </div>
-
-                                           <button
-                                             type="button"
-                                             onClick={() => handleUpdateItemSize(cat.id, item.id, sz.id, { isDefault: true })}
-                                             title={isRtl ? 'الحجم الافتراضي' : 'Default size'}
-                                             className={`px-2 py-1 rounded text-[10px] font-bold border cursor-pointer ${
-                                               sz.isDefault
-                                                 ? 'bg-amber-100 border-amber-300 text-amber-900'
-                                                 : 'bg-slate-100 border-slate-200 text-slate-600 hover:bg-slate-200'
-                                             }`}
-                                           >
-                                             {sz.isDefault ? (isRtl ? 'الافتراضي' : 'Default') : (isRtl ? 'جعل افتراضي' : 'Set Default')}
-                                           </button>
-
-                                           <button
-                                             type="button"
-                                             onClick={() => handleDeleteItemSize(cat.id, item.id, sz.id)}
-                                             className="p-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
-                                           >
-                                             <Trash2 className="w-3.5 h-3.5" />
-                                           </button>
-                                         </div>
-                                       ))}
-                                     </div>
-                                   </div>
-                                 )}
-                               </div>
+                                    {photoUploadError[item.id] && (
+                                      <p className="text-[11px] font-bold text-red-600 mt-1">
+                                        {photoUploadError[item.id]}
+                                      </p>
+                                    )}
 
                                     <div className="flex items-center gap-1 shrink-0 flex-wrap">
                                       <button
@@ -3153,72 +3199,175 @@ export function ControlPanel({
                                     className="w-4 h-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
                                   />
                                   <span className="text-xs font-bold text-slate-800">
-                                    {isRtl ? 'الصنف ده ليه أحجام مختلفة (مثل صغير، وسط، كبير)' : 'Product has different sizes'}
+                                    {isRtl ? 'الصنف ده ليه أحجام' : 'Product has different sizes'}
                                   </span>
+                                  {!item.hasSizes && (item.sizes || []).length > 0 && (
+                                    <span className="text-[10px] font-semibold text-slate-500">
+                                      ({isRtl ? `${(item.sizes || []).length} أحجام محفوظة` : `${(item.sizes || []).length} saved sizes`})
+                                    </span>
+                                  )}
                                 </label>
 
                                 {item.hasSizes && (
-                                  <div className="space-y-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
-                                    <div className="flex items-center justify-between">
+                                  <div className="space-y-2.5 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                                    <div className="flex items-center justify-between flex-wrap gap-2">
                                       <span className="text-xs font-bold text-slate-700">
                                         {isRtl ? 'أحجام الصنف وأسعارها:' : 'Product Sizes & Prices:'}
                                       </span>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleAddSizeToItem(cat.id, item.id)}
-                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-bold hover:bg-slate-800 cursor-pointer"
-                                      >
-                                        <Plus className="w-3 h-3" />
-                                        <span>{isRtl ? 'إضافة حجم' : 'Add Size'}</span>
-                                      </button>
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        {['صغير', 'وسط', 'كبير'].map((preset) => (
+                                          <button
+                                            key={preset}
+                                            type="button"
+                                            onClick={() => handleAddSizeToItem(cat.id, item.id, preset)}
+                                            className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:border-slate-400 text-[10px] font-bold text-slate-700 cursor-pointer"
+                                          >
+                                            + {preset}
+                                          </button>
+                                        ))}
+                                        <button
+                                          type="button"
+                                          onClick={() => handleAddSizeToItem(cat.id, item.id)}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-bold hover:bg-slate-800 cursor-pointer"
+                                        >
+                                          <Plus className="w-3 h-3" />
+                                          <span>{isRtl ? 'حجم مخصص' : 'Custom Size'}</span>
+                                        </button>
+                                      </div>
                                     </div>
 
-                                    <div className="space-y-2">
-                                      {(item.sizes || []).map((sz) => (
-                                        <div key={sz.id} className="flex items-center gap-2 bg-white p-2 rounded-lg border border-slate-200">
-                                          <input
-                                            type="text"
-                                            dir={isRtl ? 'rtl' : 'ltr'}
-                                            value={sz.name}
-                                            onChange={(e) => handleUpdateItemSize(cat.id, item.id, sz.id, { name: e.target.value })}
-                                            placeholder={isRtl ? 'اسم الحجم (مثال: كبير)' : 'Size name'}
-                                            className="flex-1 h-8 px-2 rounded-md border border-slate-200 text-xs font-bold focus:outline-none focus:ring-1 focus:ring-slate-900"
-                                          />
-                                          <div className="flex items-center gap-1 shrink-0">
-                                            <input
-                                              type="number"
-                                              min={0}
-                                              dir="ltr"
-                                              value={sz.price}
-                                              onChange={(e) => handleUpdateItemSize(cat.id, item.id, sz.id, { price: Math.max(0, Number(e.target.value) || 0) })}
-                                              placeholder="السعر"
-                                              className="w-20 h-8 px-2 rounded-md border border-slate-200 text-xs font-bold tabular-nums focus:outline-none focus:ring-1 focus:ring-slate-900"
-                                            />
-                                            <span className="text-[11px] font-bold text-slate-500">{labels.currency}</span>
-                                          </div>
+                                    {sizeFeedback[item.id] && (
+                                      <p className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                                        {sizeFeedback[item.id]}
+                                      </p>
+                                    )}
 
-                                          <button
-                                            type="button"
-                                            onClick={() => handleUpdateItemSize(cat.id, item.id, sz.id, { isDefault: true })}
-                                            title={isRtl ? 'الحجم الافتراضي' : 'Default size'}
-                                            className={`px-2 py-1 rounded text-[10px] font-bold border cursor-pointer ${
-                                              sz.isDefault
-                                                ? 'bg-amber-100 border-amber-300 text-amber-900'
-                                                : 'bg-slate-100 border-slate-200 text-slate-600 hover:bg-slate-200'
+                                    <div className="space-y-2">
+                                      {(item.sizes || []).map((sz, szIdx, szArr) => {
+                                        const isSzActive = sz.isActive !== false;
+                                        const isOrdered = orderedSizeIds.has(sz.id);
+                                        return (
+                                          <div
+                                            key={sz.id}
+                                            className={`flex items-center gap-1.5 flex-wrap sm:flex-nowrap bg-white p-2 rounded-lg border ${
+                                              isSzActive ? 'border-slate-200' : 'border-slate-200 opacity-65 bg-slate-50'
                                             }`}
                                           >
-                                            {sz.isDefault ? (isRtl ? 'الافتراضي' : 'Default') : (isRtl ? 'جعل افتراضي' : 'Set Default')}
-                                          </button>
+                                            <div className="flex flex-col gap-0.5 shrink-0">
+                                              <button
+                                                type="button"
+                                                disabled={szIdx === 0}
+                                                onClick={() => handleMoveItemSize(cat.id, item.id, szIdx, -1)}
+                                                title={isRtl ? 'تحريك لأعلى' : 'Move up'}
+                                                className="p-0.5 rounded text-slate-400 hover:text-slate-900 disabled:opacity-25 cursor-pointer disabled:cursor-default"
+                                              >
+                                                <ChevronUp className="w-3 h-3" />
+                                              </button>
+                                              <button
+                                                type="button"
+                                                disabled={szIdx === szArr.length - 1}
+                                                onClick={() => handleMoveItemSize(cat.id, item.id, szIdx, 1)}
+                                                title={isRtl ? 'تحريك لأسفل' : 'Move down'}
+                                                className="p-0.5 rounded text-slate-400 hover:text-slate-900 disabled:opacity-25 cursor-pointer disabled:cursor-default"
+                                              >
+                                                <ChevronDown className="w-3 h-3" />
+                                              </button>
+                                            </div>
 
-                                          <button
-                                            type="button"
-                                            onClick={() => handleDeleteItemSize(cat.id, item.id, sz.id)}
-                                            className="p-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
-                                          >
-                                            <Trash2 className="w-3.5 h-3.5" />
-                                          </button>
-                                        </div>
-                                      ))}
+                                            <input
+                                              type="text"
+                                              dir={isRtl ? 'rtl' : 'ltr'}
+                                              value={sz.name}
+                                              onChange={(e) => handleUpdateItemSize(cat.id, item.id, sz.id, { name: e.target.value })}
+                                              placeholder={isRtl ? 'مثال: عائلي، جامبو، 250 جرام' : 'Size name'}
+                                              className="flex-1 min-w-[100px] h-8 px-2 rounded-md border border-slate-200 text-xs font-bold focus:outline-none focus:ring-1 focus:ring-slate-900"
+                                            />
+                                            <div className="flex items-center gap-1 shrink-0">
+                                              <input
+                                                type="number"
+                                                min={0}
+                                                step="any"
+                                                dir="ltr"
+                                                value={sz.price}
+                                                onChange={(e) =>
+                                                  handleUpdateItemSize(cat.id, item.id, sz.id, {
+                                                    price: Math.max(0, Number(e.target.value) || 0),
+                                                  })
+                                                }
+                                                placeholder={isRtl ? 'السعر' : 'Price'}
+                                                className="w-20 h-8 px-2 rounded-md border border-slate-200 text-xs font-bold tabular-nums focus:outline-none focus:ring-1 focus:ring-slate-900"
+                                              />
+                                              <span className="text-[11px] font-bold text-slate-500">
+                                                {isRtl ? 'جنيه' : 'EGP'}
+                                              </span>
+                                            </div>
+
+                                            <button
+                                              type="button"
+                                              disabled={!isSzActive}
+                                              onClick={() => handleUpdateItemSize(cat.id, item.id, sz.id, { isDefault: true })}
+                                              title={isRtl ? 'الحجم الافتراضي' : 'Default size'}
+                                              className={`px-2 py-1 rounded text-[10px] font-bold border cursor-pointer disabled:cursor-not-allowed whitespace-nowrap ${
+                                                sz.isDefault && isSzActive
+                                                  ? 'bg-amber-100 border-amber-300 text-amber-900'
+                                                  : 'bg-slate-100 border-slate-200 text-slate-600 hover:bg-slate-200'
+                                              }`}
+                                            >
+                                              {sz.isDefault && isSzActive
+                                                ? isRtl
+                                                  ? 'الافتراضي'
+                                                  : 'Default'
+                                                : isRtl
+                                                ? 'افتراضي'
+                                                : 'Set Default'}
+                                            </button>
+
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleUpdateItemSize(cat.id, item.id, sz.id, {
+                                                  isActive: !isSzActive,
+                                                })
+                                              }
+                                              title={isSzActive ? (isRtl ? 'إيقاف الحجم' : 'Disable size') : (isRtl ? 'تفعيل الحجم' : 'Enable size')}
+                                              className={`px-2 py-1 rounded text-[10px] font-bold border cursor-pointer whitespace-nowrap ${
+                                                isSzActive
+                                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                                  : 'bg-slate-200 border-slate-300 text-slate-700'
+                                              }`}
+                                            >
+                                              {isSzActive
+                                                ? isRtl
+                                                  ? 'مفعل'
+                                                  : 'Active'
+                                                : isRtl
+                                                ? 'موقوف'
+                                                : 'Disabled'}
+                                            </button>
+
+                                            <button
+                                              type="button"
+                                              onClick={() => handleDeleteItemSize(cat.id, item.id, sz.id)}
+                                              title={
+                                                isOrdered
+                                                  ? isRtl
+                                                    ? 'لا يمكن حذف حجم له طلبات — قم بإيقافه بدلاً من ذلك'
+                                                    : 'Cannot delete ordered size — disable instead'
+                                                  : isRtl
+                                                  ? 'حذف الحجم'
+                                                  : 'Delete size'
+                                              }
+                                              className={`p-1 rounded cursor-pointer ${
+                                                isOrdered
+                                                  ? 'text-slate-300 hover:text-amber-600 hover:bg-amber-50'
+                                                  : 'text-slate-400 hover:text-red-600 hover:bg-red-50'
+                                              }`}
+                                            >
+                                              <Trash2 className="w-3.5 h-3.5" />
+                                            </button>
+                                          </div>
+                                        );
+                                      })}
                                     </div>
                                   </div>
                                 )}

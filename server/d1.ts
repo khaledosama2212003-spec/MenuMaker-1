@@ -207,6 +207,7 @@ export const D1_SCHEMA_STATEMENTS = [
     is_offer INTEGER DEFAULT 0,
     is_available INTEGER DEFAULT 1,
     is_enhanced INTEGER DEFAULT 0,
+    has_sizes INTEGER NOT NULL DEFAULT 0,
     sort_order INTEGER DEFAULT 0,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -228,10 +229,23 @@ export const D1_SCHEMA_STATEMENTS = [
     is_offer INTEGER DEFAULT 0,
     is_available INTEGER DEFAULT 1,
     is_enhanced INTEGER DEFAULT 0,
+    has_sizes INTEGER NOT NULL DEFAULT 0,
     sort_order INTEGER DEFAULT 0,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS product_sizes (
+    id TEXT PRIMARY KEY,
+    product_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    price REAL NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
   )`,
   `CREATE TABLE IF NOT EXISTS branches (
     id TEXT PRIMARY KEY,
@@ -381,7 +395,7 @@ export const D1_SCHEMA_STATEMENTS = [
     notes TEXT DEFAULT '',
     line_total REAL NOT NULL DEFAULT 0,
     FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE
-  )`,StartLine:371,TargetContent:
+  )`,
 ];
 
 export const D1_INDEX_STATEMENTS = [
@@ -420,6 +434,9 @@ export const D1_INDEX_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items(order_id)`,
   `CREATE INDEX IF NOT EXISTS idx_order_items_item_id ON order_items(item_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_order_items_size_id ON order_items(size_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_product_sizes_product_id ON product_sizes(product_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_product_sizes_active ON product_sizes(is_active)`,
 ];
 
 const D1_COLUMN_MIGRATIONS: Record<string, Array<{ name: string; alterSql: string }>> = {
@@ -517,6 +534,7 @@ const D1_COLUMN_MIGRATIONS: Record<string, Array<{ name: string; alterSql: strin
     { name: 'is_offer', alterSql: `ALTER TABLE products ADD COLUMN is_offer INTEGER DEFAULT 0` },
     { name: 'is_available', alterSql: `ALTER TABLE products ADD COLUMN is_available INTEGER DEFAULT 1` },
     { name: 'is_enhanced', alterSql: `ALTER TABLE products ADD COLUMN is_enhanced INTEGER DEFAULT 0` },
+    { name: 'has_sizes', alterSql: `ALTER TABLE products ADD COLUMN has_sizes INTEGER NOT NULL DEFAULT 0` },
     { name: 'sort_order', alterSql: `ALTER TABLE products ADD COLUMN sort_order INTEGER DEFAULT 0` },
     { name: 'created_at', alterSql: `ALTER TABLE products ADD COLUMN created_at TEXT DEFAULT ''` },
     { name: 'updated_at', alterSql: `ALTER TABLE products ADD COLUMN updated_at TEXT DEFAULT ''` },
@@ -536,9 +554,20 @@ const D1_COLUMN_MIGRATIONS: Record<string, Array<{ name: string; alterSql: strin
     { name: 'is_offer', alterSql: `ALTER TABLE menu_items ADD COLUMN is_offer INTEGER DEFAULT 0` },
     { name: 'is_available', alterSql: `ALTER TABLE menu_items ADD COLUMN is_available INTEGER DEFAULT 1` },
     { name: 'is_enhanced', alterSql: `ALTER TABLE menu_items ADD COLUMN is_enhanced INTEGER DEFAULT 0` },
+    { name: 'has_sizes', alterSql: `ALTER TABLE menu_items ADD COLUMN has_sizes INTEGER NOT NULL DEFAULT 0` },
     { name: 'sort_order', alterSql: `ALTER TABLE menu_items ADD COLUMN sort_order INTEGER DEFAULT 0` },
     { name: 'created_at', alterSql: `ALTER TABLE menu_items ADD COLUMN created_at TEXT DEFAULT ''` },
     { name: 'updated_at', alterSql: `ALTER TABLE menu_items ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  product_sizes: [
+    { name: 'product_id', alterSql: `ALTER TABLE product_sizes ADD COLUMN product_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'name', alterSql: `ALTER TABLE product_sizes ADD COLUMN name TEXT NOT NULL DEFAULT ''` },
+    { name: 'price', alterSql: `ALTER TABLE product_sizes ADD COLUMN price REAL NOT NULL DEFAULT 0` },
+    { name: 'is_active', alterSql: `ALTER TABLE product_sizes ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1` },
+    { name: 'is_default', alterSql: `ALTER TABLE product_sizes ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0` },
+    { name: 'sort_order', alterSql: `ALTER TABLE product_sizes ADD COLUMN sort_order INTEGER DEFAULT 0` },
+    { name: 'created_at', alterSql: `ALTER TABLE product_sizes ADD COLUMN created_at TEXT DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE product_sizes ADD COLUMN updated_at TEXT DEFAULT ''` },
   ],
   branches: [
     { name: 'menu_id', alterSql: `ALTER TABLE branches ADD COLUMN menu_id TEXT NOT NULL DEFAULT ''` },
@@ -1246,15 +1275,92 @@ export async function d1UpsertMenu(
       )
   );
 
-  statements.push(
-    db.prepare(`DELETE FROM products WHERE menu_id = ?`).bind(menuId)
-  );
-  statements.push(
-    db.prepare(`DELETE FROM menu_items WHERE menu_id = ?`).bind(menuId)
-  );
-  statements.push(
-    db.prepare(`DELETE FROM categories WHERE menu_id = ?`).bind(menuId)
-  );
+  // Check existing product_sizes so we never delete a size referenced by an order
+  const existingSizesRes = await db
+    .prepare(
+      `SELECT ps.id, ps.product_id, ps.name
+       FROM product_sizes ps
+       INNER JOIN products p ON p.id = ps.product_id
+       WHERE p.menu_id = ?`
+    )
+    .bind(menuId)
+    .all<{ id?: string; product_id?: string; name?: string }>()
+    .catch(() => ({ results: [] }));
+  const existingSizes = existingSizesRes.results || [];
+  const incomingSizeIds = new Set<string>();
+  const incomingProductIds = new Set<string>();
+  const incomingCategoryIds = new Set<string>();
+
+  for (const cat of normalized.categories || []) {
+    incomingCategoryIds.add(`${menuId}::${cat.id}`);
+    for (const it of cat.items || []) {
+      const prodDbId = `${menuId}::${it.id}`;
+      incomingProductIds.add(prodDbId);
+      const sizes = Array.isArray(it.sizes) ? it.sizes : [];
+      for (const sz of sizes) {
+        if (sz?.id) incomingSizeIds.add(String(sz.id));
+      }
+    }
+  }
+
+  // Also check if any size being removed from a product is already referenced in order_items
+  const removedSizeIds = existingSizes
+    .map((s) => String(s.id || ''))
+    .filter((id) => id && !incomingSizeIds.has(id));
+  if (removedSizeIds.length > 0) {
+    const orderedRes = await db
+      .prepare(`SELECT DISTINCT size_id FROM order_items WHERE size_id != ''`)
+      .all<{ size_id?: string }>()
+      .catch(() => ({ results: [] }));
+    const orderedSet = new Set(
+      (orderedRes.results || []).map((r) => String(r.size_id || ''))
+    );
+    const blocked = existingSizes.find(
+      (s) =>
+        s.id &&
+        removedSizeIds.includes(String(s.id)) &&
+        orderedSet.has(String(s.id))
+    );
+    if (blocked) {
+      const err = new Error(
+        `لا يمكن حذف الحجم "${blocked.name || blocked.id}" لأنه مستخدم في طلبات سابقة — يمكنك إيقافه بدلاً من حذفه`
+      );
+      (err as Error & { statusCode?: number }).statusCode = 409;
+      throw err;
+    }
+  }
+
+  // Delete only removed sizes, products, and categories (upsert kept ones to avoid FK cascades wiping product_sizes)
+  for (const remSizeId of removedSizeIds) {
+    statements.push(
+      db.prepare(`DELETE FROM product_sizes WHERE id = ?`).bind(remSizeId)
+    );
+  }
+
+  const existingProdsRes = await db
+    .prepare(`SELECT id FROM products WHERE menu_id = ?`)
+    .bind(menuId)
+    .all<{ id?: string }>()
+    .catch(() => ({ results: [] }));
+  for (const pRow of existingProdsRes.results || []) {
+    const pId = String(pRow.id || '');
+    if (pId && !incomingProductIds.has(pId)) {
+      statements.push(db.prepare(`DELETE FROM products WHERE id = ?`).bind(pId));
+      statements.push(db.prepare(`DELETE FROM menu_items WHERE id = ?`).bind(pId));
+    }
+  }
+
+  const existingCatsRes = await db
+    .prepare(`SELECT id FROM categories WHERE menu_id = ?`)
+    .bind(menuId)
+    .all<{ id?: string }>()
+    .catch(() => ({ results: [] }));
+  for (const cRow of existingCatsRes.results || []) {
+    const cId = String(cRow.id || '');
+    if (cId && !incomingCategoryIds.has(cId)) {
+      statements.push(db.prepare(`DELETE FROM categories WHERE id = ?`).bind(cId));
+    }
+  }
 
   const categories = normalized.categories || [];
   for (let ci = 0; ci < categories.length; ci++) {
@@ -1263,7 +1369,14 @@ export async function d1UpsertMenu(
     statements.push(
       db
         .prepare(
-          `INSERT INTO categories (id, menu_id, name_ar, name_en, sort_order) VALUES (?, ?, ?, ?, ?)`
+          `INSERT INTO categories (id, menu_id, name_ar, name_en, sort_order, updated_at)
+           VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(id) DO UPDATE SET
+             menu_id = excluded.menu_id,
+             name_ar = excluded.name_ar,
+             name_en = excluded.name_en,
+             sort_order = excluded.sort_order,
+             updated_at = CURRENT_TIMESTAMP`
         )
         .bind(catDbId, menuId, cat.nameAr || '', cat.nameEn || '', ci)
     );
@@ -1280,7 +1393,7 @@ export async function d1UpsertMenu(
         it.nameEn || '',
         it.descAr || '',
         it.descEn || '',
-        Number(it.price || 0),
+        Math.max(0, Number(it.price || 0)),
         it.oldPrice !== undefined ? Number(it.oldPrice) : null,
         it.image || '',
         it.imagePublicId || '',
@@ -1294,18 +1407,57 @@ export async function d1UpsertMenu(
       statements.push(
         db
           .prepare(
-            `INSERT INTO products (id, menu_id, category_id, name_ar, name_en, desc_ar, desc_en, price, old_price, image_url, image_public_id, is_best_seller, is_offer, is_available, is_enhanced, has_sizes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            `INSERT INTO products (id, menu_id, category_id, name_ar, name_en, desc_ar, desc_en, price, old_price, image_url, image_public_id, is_best_seller, is_offer, is_available, is_enhanced, has_sizes, sort_order, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             ON CONFLICT(id) DO UPDATE SET
+               menu_id = excluded.menu_id,
+               category_id = excluded.category_id,
+               name_ar = excluded.name_ar,
+               name_en = excluded.name_en,
+               desc_ar = excluded.desc_ar,
+               desc_en = excluded.desc_en,
+               price = excluded.price,
+               old_price = excluded.old_price,
+               image_url = excluded.image_url,
+               image_public_id = excluded.image_public_id,
+               is_best_seller = excluded.is_best_seller,
+               is_offer = excluded.is_offer,
+               is_available = excluded.is_available,
+               is_enhanced = excluded.is_enhanced,
+               has_sizes = excluded.has_sizes,
+               sort_order = excluded.sort_order,
+               updated_at = CURRENT_TIMESTAMP`
           )
           .bind(...args)
       );
       statements.push(
         db
           .prepare(
-            `INSERT INTO menu_items (id, menu_id, category_id, name_ar, name_en, desc_ar, desc_en, price, old_price, image_url, image_public_id, is_best_seller, is_offer, is_available, is_enhanced, has_sizes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            `INSERT INTO menu_items (id, menu_id, category_id, name_ar, name_en, desc_ar, desc_en, price, old_price, image_url, image_public_id, is_best_seller, is_offer, is_available, is_enhanced, has_sizes, sort_order, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             ON CONFLICT(id) DO UPDATE SET
+               menu_id = excluded.menu_id,
+               category_id = excluded.category_id,
+               name_ar = excluded.name_ar,
+               name_en = excluded.name_en,
+               desc_ar = excluded.desc_ar,
+               desc_en = excluded.desc_en,
+               price = excluded.price,
+               old_price = excluded.old_price,
+               image_url = excluded.image_url,
+               image_public_id = excluded.image_public_id,
+               is_best_seller = excluded.is_best_seller,
+               is_offer = excluded.is_offer,
+               is_available = excluded.is_available,
+               is_enhanced = excluded.is_enhanced,
+               has_sizes = excluded.has_sizes,
+               sort_order = excluded.sort_order,
+               updated_at = CURRENT_TIMESTAMP`
           )
           .bind(...args)
       );
 
+      // Upsert sizes (preserves existing sizes even when hasSizes is toggled OFF)
       const sizes = Array.isArray(it.sizes) ? it.sizes : [];
       for (let si = 0; si < sizes.length; si++) {
         const sz = sizes[si];
@@ -1313,13 +1465,22 @@ export async function d1UpsertMenu(
         statements.push(
           db
             .prepare(
-              `INSERT INTO product_sizes (id, product_id, name, price, is_active, is_default, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)`
+              `INSERT INTO product_sizes (id, product_id, name, price, is_active, is_default, sort_order, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(id) DO UPDATE SET
+                 product_id = excluded.product_id,
+                 name = excluded.name,
+                 price = excluded.price,
+                 is_active = excluded.is_active,
+                 is_default = excluded.is_default,
+                 sort_order = excluded.sort_order,
+                 updated_at = CURRENT_TIMESTAMP`
             )
             .bind(
               szId,
               prodDbId,
               String(sz.name || '').trim(),
-              Number(sz.price || 0),
+              Math.max(0, Number(sz.price || 0)),
               sz.isActive !== false ? 1 : 0,
               sz.isDefault ? 1 : 0,
               typeof sz.sortOrder === 'number' ? sz.sortOrder : si
@@ -2637,5 +2798,184 @@ export async function d1DeleteDiscountCode(id: string): Promise<boolean> {
     .run();
   return Number(res.meta?.changes || 0) > 0;
 }
+
+export async function d1GetOrderedSizeIds(): Promise<string[]> {
+  const db = await ensureD1Schema();
+  if (!db) return [];
+  const res = await db
+    .prepare(`SELECT DISTINCT size_id FROM order_items WHERE size_id IS NOT NULL AND size_id != ''`)
+    .all<{ size_id?: string }>();
+  return (res.results || [])
+    .map((r) => String(r.size_id || '').trim())
+    .filter(Boolean);
+}
+
+export interface AuthoritativeOrderItemInput {
+  itemId: string;
+  sizeId?: string;
+  quantity: number;
+  notes?: string;
+}
+
+export interface AuthoritativeOrderItemResult {
+  itemId: string;
+  sizeId: string;
+  sizeName: string;
+  nameAr: string;
+  nameEn: string;
+  quantity: number;
+  unitPrice: number;
+  notes: string;
+  lineTotal: number;
+}
+
+/**
+ * Strictly resolves order item prices, names, and selected sizes from D1 (`products` + `product_sizes`).
+ * Never trusts client-supplied unit prices or size names.
+ */
+export async function d1ResolveOrderItemsPricing(params: {
+  menuId: string;
+  shortCode: string;
+  rawItems: AuthoritativeOrderItemInput[];
+}): Promise<
+  | { ok: true; items: AuthoritativeOrderItemResult[] }
+  | { ok: false; error: string }
+> {
+  const db = await ensureD1Schema();
+  if (!db) {
+    return { ok: false, error: 'قاعدة البيانات غير متاحة حالياً' };
+  }
+
+  // Resolve real menu ID in DB (supports shortCode or id)
+  const menuRow = await db
+    .prepare(
+      `SELECT id FROM menus WHERE (id = ? OR short_code = ?) AND deleted_at IS NULL LIMIT 1`
+    )
+    .bind(params.menuId, params.shortCode)
+    .first<{ id?: string }>();
+
+  if (!menuRow?.id) {
+    return { ok: false, error: 'المنيو غير موجود أو تم إيقافه' };
+  }
+  const realMenuId = String(menuRow.id);
+
+  const resolved: AuthoritativeOrderItemResult[] = [];
+
+  for (const raw of params.rawItems) {
+    const rawItemId = String(raw.itemId || '').trim();
+    const rawSizeId = String(raw.sizeId || '').trim();
+    const qtyNum = Number(raw.quantity);
+    if (!rawItemId) {
+      return { ok: false, error: 'يوجد صنف غير معروف في السلة' };
+    }
+    if (!Number.isFinite(qtyNum) || qtyNum < 1 || qtyNum > 99) {
+      return { ok: false, error: 'كمية الصنف يجب أن تكون بين 1 و 99' };
+    }
+    const qty = Math.round(qtyNum);
+
+    const dbProdId = `${realMenuId}::${rawItemId}`;
+    const prod = await db
+      .prepare(
+        `SELECT id, name_ar, name_en, price, is_available, has_sizes
+         FROM products
+         WHERE menu_id = ? AND (id = ? OR id = ?)
+         LIMIT 1`
+      )
+      .bind(realMenuId, dbProdId, rawItemId)
+      .first<{
+        id: string;
+        name_ar?: string;
+        name_en?: string;
+        price?: number;
+        is_available?: number;
+        has_sizes?: number;
+      }>();
+
+    if (!prod?.id) {
+      return {
+        ok: false,
+        error: 'أحد الأصناف في السلة لم يعد متاحاً — يرجى تحديث المنيو والمحاولة مرة أخرى',
+      };
+    }
+
+    if (Number(prod.is_available ?? 1) === 0) {
+      const label = prod.name_ar || prod.name_en || rawItemId;
+      return { ok: false, error: `الصنف "${label}" غير متاح حالياً` };
+    }
+
+    const nameAr = String(prod.name_ar || '');
+    const nameEn = String(prod.name_en || '');
+    const displayLabel = nameAr || nameEn || rawItemId;
+    const hasSizes = Number(prod.has_sizes ?? 0) === 1;
+    const cleanNotes =
+      typeof raw.notes === 'string' ? raw.notes.trim().slice(0, 200) : '';
+
+    if (hasSizes) {
+      const activeSizesRes = await db
+        .prepare(
+          `SELECT id, name, price, is_active
+           FROM product_sizes
+           WHERE product_id = ? AND is_active = 1`
+        )
+        .bind(prod.id)
+        .all<{ id: string; name?: string; price?: number; is_active?: number }>();
+      const activeSizes = activeSizesRes.results || [];
+
+      if (activeSizes.length > 0) {
+        if (!rawSizeId) {
+          return {
+            ok: false,
+            error: `يرجى اختيار حجم الصنف "${displayLabel}" قبل إتمام الطلب`,
+          };
+        }
+        const matchedSize = activeSizes.find(
+          (s) => String(s.id) === rawSizeId
+        );
+        if (!matchedSize) {
+          return {
+            ok: false,
+            error: `الحجم المختار للصنف "${displayLabel}" غير متاح أو غير صحيح`,
+          };
+        }
+        const unitPrice = Math.round(Math.max(0, Number(matchedSize.price || 0)) * 100) / 100;
+        if (unitPrice <= 0) {
+          return {
+            ok: false,
+            error: `سعر الحجم المختار للصنف "${displayLabel}" غير صالح`,
+          };
+        }
+        resolved.push({
+          itemId: rawItemId,
+          sizeId: String(matchedSize.id),
+          sizeName: String(matchedSize.name || '').trim(),
+          nameAr,
+          nameEn,
+          quantity: qty,
+          unitPrice,
+          notes: cleanNotes,
+          lineTotal: Math.round(qty * unitPrice * 100) / 100,
+        });
+        continue;
+      }
+    }
+
+    // No active sizes enabled — use base product price strictly from DB
+    const basePrice = Math.round(Math.max(0, Number(prod.price || 0)) * 100) / 100;
+    resolved.push({
+      itemId: rawItemId,
+      sizeId: '',
+      sizeName: '',
+      nameAr,
+      nameEn,
+      quantity: qty,
+      unitPrice: basePrice,
+      notes: cleanNotes,
+      lineTotal: Math.round(qty * basePrice * 100) / 100,
+    });
+  }
+
+  return { ok: true, items: resolved };
+}
+
 
 

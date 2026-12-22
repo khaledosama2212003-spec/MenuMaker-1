@@ -12,6 +12,7 @@ import {
   d1GetAllTemplateSettings,
   d1GetDiscountCodeByCode,
   d1GetMenuByShortCode,
+  d1GetOrderedSizeIds,
   d1GetOwnerAdmin,
   d1GetPublicDeliveryOptions,
   d1GetSetting,
@@ -22,6 +23,7 @@ import {
   d1ListOrders,
   d1PermanentDeleteMenu,
   d1ResolveOrderDeliverySelection,
+  d1ResolveOrderItemsPricing,
   d1RestoreMenu,
   d1SaveTemplateSettings,
   d1SetAdminCredential,
@@ -481,6 +483,8 @@ export type ServerOrderStatus =
 
 export interface ServerOrderItemRecord {
   itemId: string;
+  sizeId?: string;
+  sizeName?: string;
   nameAr: string;
   nameEn: string;
   quantity: number;
@@ -647,6 +651,18 @@ export async function dbToggleDiscountCode(id: string, isActive?: boolean) {
 export async function dbDeleteDiscountCode(id: string) {
   requireD1Configured();
   return d1DeleteDiscountCode(id);
+}
+
+export async function dbGetOrderedSizeIds(): Promise<string[]> {
+  requireD1Configured();
+  return d1GetOrderedSizeIds();
+}
+
+export async function dbResolveOrderItemsPricing(
+  params: Parameters<typeof d1ResolveOrderItemsPricing>[0]
+) {
+  requireD1Configured();
+  return d1ResolveOrderItemsPricing(params);
 }
 
 

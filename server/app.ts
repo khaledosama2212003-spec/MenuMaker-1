@@ -31,6 +31,7 @@ import {
   dbGetHealth,
   dbGetMenuAnalytics,
   dbGetMenuByShortCode,
+  dbGetOrderedSizeIds,
   dbGetPublicDeliveryOptions,
   dbListBranches,
   dbListDeliveryZones,
@@ -39,6 +40,7 @@ import {
   dbListOrders,
   dbPermanentDeleteMenu,
   dbResolveOrderDeliverySelection,
+  dbResolveOrderItemsPricing,
   dbRestoreMenu,
   dbSaveTemplateSettings,
   dbToggleBranch,
@@ -72,6 +74,7 @@ import {
   validateEgyptianLandline,
   validateEgyptianMobile,
   validateGoogleMapsUrl,
+  validateProductSizesPayload,
 } from './validation.js';
 
 function setNoStoreHeaders(res: express.Response) {
@@ -303,11 +306,11 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
     try {
       const menu = await dbGetMenuByShortCode(req.params.code);
       if (!menu) {
-        return res.status(404).json({ error: 'Menu not found' });
+        return res.status(404).json({ error: 'المنيو غير موجود' });
       }
       return res.json({ menu });
-    } catch (err: any) {
-      return res.status(500).json({ error: err?.message || 'Failed to fetch menu' });
+    } catch {
+      return res.status(500).json({ error: 'تعذر تحميل المنيو حالياً' });
     }
   });
 
@@ -317,26 +320,70 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
     try {
       const data = await dbListMenus();
       res.json(data);
+    } catch {
+      res.status(500).json({ error: 'تعذر تحميل قائمة المنيوهات حالياً' });
+    }
+  });
+
+  const validateMenuItemsSizes = (menuPayload: any): { ok: true } | { ok: false; error: string } => {
+    const categories = Array.isArray(menuPayload?.categories) ? menuPayload.categories : [];
+    for (const cat of categories) {
+      const items = Array.isArray(cat?.items) ? cat.items : [];
+      for (const it of items) {
+        if (it?.hasSizes) {
+          const check = validateProductSizesPayload(true, it.sizes);
+          if (!check.ok) {
+            const label = String(it?.nameAr || it?.nameEn || '').trim();
+            return {
+              ok: false,
+              error: label ? `الصنف "${label}": ${check.error}` : check.error,
+            };
+          }
+        }
+      }
+    }
+    return { ok: true };
+  };
+
+  router.get('/product-sizes/ordered', requireAdminAuth, async (_req, res) => {
+    setNoStoreHeaders(res);
+    try {
+      const sizeIds = await dbGetOrderedSizeIds();
+      return res.json({ ok: true, sizeIds });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to load menus' });
+      const status = getErrorStatus(err);
+      return res.status(status).json({
+        ok: false,
+        error: status === 500 ? 'تعذر فحص الأحجام المستخدمة في الطلبات' : (err?.message || 'تعذر فحص الأحجام المستخدمة في الطلبات'),
+      });
     }
   });
 
   router.post('/menus', requireAdminAuth, async (req, res) => {
     try {
+      const sizeCheck = validateMenuItemsSizes(req.body);
+      if (!sizeCheck.ok) {
+        return res.status(400).json({ ok: false, error: sizeCheck.error });
+      }
       const saved = await dbUpsertMenu(req.body);
       res.json({ ok: true, menu: saved });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to save menu' });
+      const status = typeof err?.statusCode === 'number' ? err.statusCode : getErrorStatus(err);
+      res.status(status).json({ error: status === 500 ? 'تعذر حفظ المنيو حالياً' : (err?.message || 'Failed to save menu') });
     }
   });
 
   router.put('/menus/:id', requireAdminAuth, async (req, res) => {
     try {
+      const sizeCheck = validateMenuItemsSizes(req.body);
+      if (!sizeCheck.ok) {
+        return res.status(400).json({ ok: false, error: sizeCheck.error });
+      }
       const saved = await dbUpsertMenu({ ...req.body, id: req.params.id });
       res.json({ ok: true, menu: saved });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to update menu' });
+      const status = typeof err?.statusCode === 'number' ? err.statusCode : getErrorStatus(err);
+      res.status(status).json({ error: status === 500 ? 'تعذر تحديث المنيو حالياً' : (err?.message || 'Failed to update menu') });
     }
   });
 
@@ -412,7 +459,7 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
 
       const match = dataUrl.match(/^data:([a-zA-Z0-9/+.-]+);base64,(.+)$/s);
       if (!match) {
-        return res.status(400).json({ ok: false, error: 'Invalid base64 data URL' });
+        return res.status(400).json({ ok: false, error: 'صيغة الصورة غير صالحة' });
       }
       const mimeType = explicitMime || match[1].toLowerCase();
       const buffer = Buffer.from(match[2], 'base64');
@@ -444,9 +491,10 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
         storage: stored.storage,
       });
     } catch (err: any) {
-      return res.status(getErrorStatus(err)).json({
+      const status = getErrorStatus(err);
+      return res.status(status).json({
         ok: false,
-        error: err?.message || 'Failed to upload media to R2',
+        error: status === 500 ? 'تعذر رفع الصورة حالياً — حاول مرة أخرى' : (err?.message || 'تعذر رفع الصورة'),
       });
     }
   });
@@ -455,16 +503,17 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
     try {
       const media = await getMediaObject(req.params.folder, req.params.filename);
       if (!media) {
-        return res.status(404).json({ error: 'Media not found' });
+        return res.status(404).json({ error: 'الملف غير موجود' });
       }
       res.setHeader('Content-Type', media.contentType);
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       return res.send(media.bytes);
     } catch (err: any) {
+      const status = getErrorStatus(err);
       return res
-        .status(getErrorStatus(err))
-        .json({ error: err?.message || 'Failed to read media' });
+        .status(status)
+        .json({ error: status === 500 ? 'تعذر قراءة الملف حالياً' : (err?.message || 'تعذر قراءة الملف') });
     }
   });
 
@@ -477,9 +526,10 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
       const result = await dbDeleteMedia(publicId);
       return res.json({ ok: true, ...result });
     } catch (err: any) {
+      const status = getErrorStatus(err);
       return res
-        .status(getErrorStatus(err))
-        .json({ error: err?.message || 'Failed to delete media' });
+        .status(status)
+        .json({ error: status === 500 ? 'تعذر حذف الصورة حالياً' : (err?.message || 'تعذر حذف الصورة') });
     }
   });
 
@@ -1152,24 +1202,27 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
         });
       }
 
-      const items = rawItems.map((it: any) => {
-        const qty = Math.max(1, Math.min(99, Math.round(Number(it?.quantity || 1))));
-        const price = Math.max(0, Number(it?.unitPrice || 0));
-        return {
-          itemId: String(it?.itemId || ''),
-          sizeId: String(it?.sizeId || ''),
-          sizeName: String(it?.sizeName || ''),
-          nameAr: String(it?.nameAr || ''),
-          nameEn: String(it?.nameEn || ''),
-          quantity: qty,
-          unitPrice: price,
+      // Never trust browser prices or size names: resolve strictly from D1 products & product_sizes
+      const pricingRes = await dbResolveOrderItemsPricing({
+        menuId: menuId || shortCode,
+        shortCode: shortCode || menuId,
+        rawItems: rawItems.map((it: any) => ({
+          itemId: String(it?.itemId || '').trim(),
+          sizeId: String(it?.sizeId || '').trim(),
+          quantity: Number(it?.quantity),
           notes: typeof it?.notes === 'string' ? it.notes.trim().slice(0, 200) : '',
-          lineTotal: Math.round(qty * price * 100) / 100,
-        };
+        })),
       });
+      if (!pricingRes.ok) {
+        return res.status(400).json({
+          ok: false,
+          error: pricingRes.error,
+        });
+      }
+      const items = pricingRes.items;
 
       const subtotal = Math.round(
-        items.reduce((sum: number, it: any) => sum + it.lineTotal, 0) * 100
+        items.reduce((sum, it) => sum + it.lineTotal, 0) * 100
       ) / 100;
       const deliveryFee = resolvedDelivery.deliveryFee;
 
@@ -1255,7 +1308,7 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
           : getErrorStatus(err);
       return res.status(status).json({
         ok: false,
-        error: err?.message || 'Failed to save order',
+        error: status === 500 ? 'تعذر حفظ الطلب حالياً — يرجى المحاولة مرة أخرى' : (err?.message || 'تعذر حفظ الطلب'),
       });
     }
   });
@@ -1265,10 +1318,10 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
     try {
       const orders = await dbListOrders();
       return res.json({ ok: true, orders });
-    } catch (err: any) {
+    } catch {
       return res.status(500).json({
         ok: false,
-        error: err?.message || 'Failed to load orders',
+        error: 'تعذر تحميل الطلبات حالياً',
       });
     }
   });
@@ -1285,20 +1338,20 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
         'cancelled',
       ];
       if (!allowed.includes(statusRaw as ServerOrderStatus)) {
-        return res.status(400).json({ ok: false, error: 'Invalid order status' });
+        return res.status(400).json({ ok: false, error: 'حالة الطلب غير صالحة' });
       }
       const updated = await dbUpdateOrderStatus(
         req.params.id,
         statusRaw as ServerOrderStatus
       );
       if (!updated) {
-        return res.status(404).json({ ok: false, error: 'Order not found' });
+        return res.status(404).json({ ok: false, error: 'الطلب غير موجود' });
       }
       return res.json({ ok: true, status: statusRaw });
-    } catch (err: any) {
+    } catch {
       return res.status(500).json({
         ok: false,
-        error: err?.message || 'Failed to update order status',
+        error: 'تعذر تحديث حالة الطلب حالياً',
       });
     }
   });

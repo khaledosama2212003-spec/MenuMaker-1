@@ -285,6 +285,21 @@ export function ClientDashboard({
     };
   }, []);
 
+  // Auto-refresh orders list every 20s while viewing the Orders tab so new orders appear automatically
+  useEffect(() => {
+    if (activeTab !== 'orders') return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        apiFetchOrders()
+          .then((list) => setOrders(list))
+          .catch(() => {
+            // Keep existing list on transient poll failure
+          });
+      }
+    }, 20000);
+    return () => window.clearInterval(timer);
+  }, [activeTab]);
+
   const kpiStats = useMemo(() => {
     const todayPrefix = new Date().toISOString().slice(0, 10);
     const ordersToday = orders.filter((o) =>
@@ -2056,27 +2071,33 @@ export function ClientDashboard({
                       </div>
 
                       <div className="space-y-1.5">
-                        {order.items.map((it, idx) => (
-                          <div
-                            key={`${it.itemId || idx}`}
-                            className="flex items-center justify-between text-xs sm:text-sm py-1 border-b border-slate-100 last:border-b-0"
-                          >
-                            <div className="min-w-0">
-                              <span className="font-extrabold text-slate-900">
-                                {it.quantity}×{' '}
-                                {isRtl ? it.nameAr || it.nameEn : it.nameEn || it.nameAr}
-                              </span>
-                              {it.notes && (
-                                <span className="ms-2 text-xs text-amber-700 font-semibold">
-                                  ({it.notes})
+                        {order.items.map((it, idx) => {
+                          const itemLabel = isRtl
+                            ? it.nameAr || it.nameEn
+                            : it.nameEn || it.nameAr;
+                          const sizePart = it.sizeName ? ` - ${it.sizeName}` : '';
+                          return (
+                            <div
+                              key={`${it.itemId || idx}-${it.sizeId || idx}`}
+                              className="flex items-center justify-between gap-2 text-xs sm:text-sm py-1 border-b border-slate-100 last:border-b-0"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-extrabold text-slate-900">
+                                  {itemLabel}
+                                  {sizePart} × {it.quantity}
                                 </span>
-                              )}
+                                {it.notes && (
+                                  <span className="ms-2 text-xs text-amber-700 font-semibold">
+                                    ({it.notes})
+                                  </span>
+                                )}
+                              </div>
+                              <span className="font-bold text-slate-700 tabular-nums shrink-0">
+                                = {it.lineTotal} {isRtl ? 'جنيه' : 'EGP'}
+                              </span>
                             </div>
-                            <span className="font-bold text-slate-700 tabular-nums shrink-0">
-                              {it.lineTotal} {isRtl ? 'ج' : 'EGP'}
-                            </span>
-                          </div>
-                        ))}
+                          );
+                        })}
                         {order.notes && (
                           <p className="text-xs font-semibold text-slate-600 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-2">
                             {isRtl ? 'ملاحظات العميل:' : 'Customer Notes:'} {order.notes}

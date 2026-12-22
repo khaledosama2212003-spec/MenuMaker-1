@@ -41,6 +41,7 @@ import {
   MenuItem,
   OrderPaymentMethod,
   OrderType,
+  ProductSize,
   SelectiveColorPartKey,
   TemplateSectionId,
   TemplateSettings,
@@ -416,6 +417,8 @@ function ActiveCustomerMenuView({
   const [popupItem, setPopupItem] = useState<MenuItem | null>(null);
   const [popupQty, setPopupQty] = useState(1);
   const [popupNotes, setPopupNotes] = useState('');
+  const [popupSizeId, setPopupSizeId] = useState<string>('');
+  const [popupSizeError, setPopupSizeError] = useState<string | null>(null);
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
 
   const [orderType, setOrderType] = useState<OrderType>('delivery');
@@ -524,6 +527,29 @@ function ActiveCustomerMenuView({
     };
   }, [isPreviewMode, cartDrawerOpen]);
 
+  const getActiveSizes = (item: MenuItem): ProductSize[] => {
+    if (!item.hasSizes || !Array.isArray(item.sizes)) return [];
+    return item.sizes
+      .filter((s) => s && s.isActive !== false && String(s.name || '').trim() !== '' && Number(s.price) > 0)
+      .slice()
+      .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+  };
+
+  const getDefaultActiveSize = (item: MenuItem): ProductSize | null => {
+    const active = getActiveSizes(item);
+    if (active.length === 0) return null;
+    return active.find((s) => s.isDefault) || active[0];
+  };
+
+  const getMinDisplayPrice = (item: MenuItem): { hasSizes: boolean; price: number } => {
+    const active = getActiveSizes(item);
+    if (active.length === 0) {
+      return { hasSizes: false, price: Number(item.price) || 0 };
+    }
+    const minPrice = Math.min(...active.map((s) => Number(s.price) || 0));
+    return { hasSizes: true, price: minPrice };
+  };
+
   const handleDishCardClick = (item: MenuItem) => {
     if (!isPreviewMode && analyticsMenuKey) {
       void apiTrackItemClick(analyticsMenuKey, {
@@ -532,15 +558,35 @@ function ActiveCustomerMenuView({
         nameEn: item.nameEn,
       });
     }
+    const defSize = getDefaultActiveSize(item);
     setPopupItem(item);
     setPopupQty(1);
     setPopupNotes('');
+    setPopupSizeId(defSize ? defSize.id : '');
+    setPopupSizeError(null);
   };
 
-  const addItemToCart = (item: MenuItem, qty = 1, notes = '') => {
+  const addItemToCart = (
+    item: MenuItem,
+    qty = 1,
+    notes = '',
+    selectedSize?: ProductSize | null
+  ) => {
     if (item.isAvailable === false) return;
+    const activeSizes = getActiveSizes(item);
+    if (activeSizes.length > 0 && !selectedSize) {
+      handleDishCardClick(item);
+      return;
+    }
+    const sizeId = selectedSize ? selectedSize.id : undefined;
+    const sizeName = selectedSize ? selectedSize.name : undefined;
+    const unitPrice = selectedSize ? Number(selectedSize.price) || 0 : Number(item.price) || 0;
     const cleanNotes = notes.trim();
-    const cartKey = cleanNotes ? `${item.id}::${cleanNotes}` : item.id;
+    const cartKeyParts = [item.id];
+    if (sizeId) cartKeyParts.push(`sz:${sizeId}`);
+    if (cleanNotes) cartKeyParts.push(`n:${cleanNotes}`);
+    const cartKey = cartKeyParts.join('::');
+
     setCart((prev) => {
       const existing = prev.find((c) => c.cartKey === cartKey);
       if (existing) {
@@ -553,9 +599,11 @@ function ActiveCustomerMenuView({
         {
           cartKey,
           itemId: item.id,
+          sizeId,
+          sizeName,
           nameAr: item.nameAr,
           nameEn: item.nameEn,
-          price: Number(item.price) || 0,
+          price: unitPrice,
           image: item.image,
           quantity: qty,
           notes: cleanNotes || undefined,
@@ -1419,16 +1467,27 @@ function ActiveCustomerMenuView({
                       </h3>
                       <div className="flex items-center justify-between gap-2">
                         <p
-                          className="text-base font-extrabold tabular-nums"
+                          className="text-sm sm:text-base font-extrabold tabular-nums"
                           style={{ color: itemPriceColor }}
                         >
-                          {item.price} {labels.currency}
+                          {(() => {
+                            const pi = getMinDisplayPrice(item);
+                            return pi.hasSizes
+                              ? isRtl
+                                ? `يبدأ من ${pi.price} ${labels.currency}`
+                                : `From ${pi.price} ${labels.currency}`
+                              : `${pi.price} ${labels.currency}`;
+                          })()}
                         </p>
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            addItemToCart(item, 1);
+                            if (getActiveSizes(item).length > 0) {
+                              handleDishCardClick(item);
+                            } else {
+                              addItemToCart(item, 1);
+                            }
                           }}
                           aria-label={isRtl ? 'أضف للسلة' : 'Add to cart'}
                           className="w-8 h-8 rounded-full flex items-center justify-center text-white shadow-xs cursor-pointer shrink-0 transition-transform active:scale-95"
@@ -1524,25 +1583,38 @@ function ActiveCustomerMenuView({
                       <div className="flex items-center justify-between gap-2 pt-0.5">
                         <div className="flex items-baseline gap-2 tabular-nums">
                           <span
-                            className="text-lg font-extrabold"
+                            className="text-base sm:text-lg font-extrabold"
                             style={{ color: itemPriceColor }}
                           >
-                            {item.price} {labels.currency}
+                            {(() => {
+                              const pi = getMinDisplayPrice(item);
+                              return pi.hasSizes
+                                ? isRtl
+                                  ? `يبدأ من ${pi.price} ${labels.currency}`
+                                  : `From ${pi.price} ${labels.currency}`
+                                : `${pi.price} ${labels.currency}`;
+                            })()}
                           </span>
-                          {item.oldPrice && item.oldPrice > item.price && (
-                            <span
-                              className="text-xs line-through opacity-65"
-                              style={{ color: theme.textSecondary }}
-                            >
-                              {item.oldPrice} {labels.currency}
-                            </span>
-                          )}
+                          {!getMinDisplayPrice(item).hasSizes &&
+                            item.oldPrice &&
+                            item.oldPrice > item.price && (
+                              <span
+                                className="text-xs line-through opacity-65"
+                                style={{ color: theme.textSecondary }}
+                              >
+                                {item.oldPrice} {labels.currency}
+                              </span>
+                            )}
                         </div>
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            addItemToCart(item, 1);
+                            if (getActiveSizes(item).length > 0) {
+                              handleDishCardClick(item);
+                            } else {
+                              addItemToCart(item, 1);
+                            }
                           }}
                           aria-label={isRtl ? 'أضف للسلة' : 'Add to cart'}
                           className="w-8 h-8 rounded-full flex items-center justify-center shadow-xs cursor-pointer shrink-0 transition-transform active:scale-95"
@@ -1789,16 +1861,25 @@ function ActiveCustomerMenuView({
                                         : {}),
                                     }}
                                   >
-                                    {item.price} {labels.currency}
+                                    {(() => {
+                                      const pi = getMinDisplayPrice(item);
+                                      return pi.hasSizes
+                                        ? isRtl
+                                          ? `يبدأ من ${pi.price} ${labels.currency}`
+                                          : `From ${pi.price} ${labels.currency}`
+                                        : `${pi.price} ${labels.currency}`;
+                                    })()}
                                   </span>
-                                  {item.oldPrice && item.oldPrice > item.price && (
-                                    <span
-                                      className="text-xs line-through opacity-65"
-                                      style={{ color: theme.textSecondary }}
-                                    >
-                                      {item.oldPrice} {labels.currency}
-                                    </span>
-                                  )}
+                                  {!getMinDisplayPrice(item).hasSizes &&
+                                    item.oldPrice &&
+                                    item.oldPrice > item.price && (
+                                      <span
+                                        className="text-xs line-through opacity-65"
+                                        style={{ color: theme.textSecondary }}
+                                      >
+                                        {item.oldPrice} {labels.currency}
+                                      </span>
+                                    )}
                                 </div>
 
                                 {!soldOut && (
@@ -1809,7 +1890,13 @@ function ActiveCustomerMenuView({
                                     {getItemCartCount(item.id) > 0 ? (
                                       <button
                                         type="button"
-                                        onClick={() => addItemToCart(item, 1)}
+                                        onClick={() => {
+                                          if (getActiveSizes(item).length > 0) {
+                                            handleDishCardClick(item);
+                                          } else {
+                                            addItemToCart(item, 1);
+                                          }
+                                        }}
                                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-extrabold shadow-xs cursor-pointer transition-transform active:scale-95"
                                         style={{
                                           backgroundColor: theme.buttonBg,
@@ -1824,7 +1911,13 @@ function ActiveCustomerMenuView({
                                     ) : (
                                       <button
                                         type="button"
-                                        onClick={() => addItemToCart(item, 1)}
+                                        onClick={() => {
+                                          if (getActiveSizes(item).length > 0) {
+                                            handleDishCardClick(item);
+                                          } else {
+                                            addItemToCart(item, 1);
+                                          }
+                                        }}
                                         aria-label={isRtl ? 'أضف للسلة' : 'Add to cart'}
                                         className="w-9 h-9 rounded-full flex items-center justify-center shadow-xs cursor-pointer transition-transform active:scale-95"
                                         style={{
@@ -1846,6 +1939,46 @@ function ActiveCustomerMenuView({
                   </section>
                 );
               })}
+
+              {visibleCategories.length === 0 && (
+                <div
+                  className="rounded-2xl border p-10 text-center space-y-2"
+                  style={{
+                    borderColor: theme.borderColor,
+                    backgroundColor: theme.surfaceBg,
+                  }}
+                >
+                  <UtensilsCrossed
+                    className="w-10 h-10 mx-auto opacity-40"
+                    style={{ color: theme.textSecondary }}
+                  />
+                  <p
+                    className="text-sm font-extrabold"
+                    style={{ color: theme.textPrimary }}
+                  >
+                    {searchQuery.trim()
+                      ? isRtl
+                        ? `لا توجد نتائج مطابقة للبحث "${searchQuery.trim()}"`
+                        : `No dishes match "${searchQuery.trim()}"`
+                      : isRtl
+                      ? 'لا توجد أصناف في هذا القسم حالياً'
+                      : 'No dishes available in this category yet'}
+                  </p>
+                  {searchQuery.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      className="mt-2 px-4 py-2 rounded-xl text-xs font-extrabold cursor-pointer"
+                      style={{
+                        backgroundColor: theme.buttonBg,
+                        color: theme.buttonText,
+                      }}
+                    >
+                      {isRtl ? 'مسح البحث' : 'Clear search'}
+                    </button>
+                  )}
+                </div>
+              )}
 
               {/* Gallery Photos */}
               {galleryPhotos.length > 0 && (
@@ -2708,7 +2841,17 @@ function ActiveCustomerMenuView({
         const pDesc = ((isRtl ? popupItem.descAr : popupItem.descEn) || '').trim();
         const pImg = normalizeMediaUrl(popupItem.image, 900);
         const pSoldOut = popupItem.isAvailable === false;
-        const lineTotal = (Number(popupItem.price) || 0) * popupQty;
+        const activeSizes = getActiveSizes(popupItem);
+        const hasActiveSizes = activeSizes.length > 0;
+        const selectedSize = hasActiveSizes
+          ? activeSizes.find((s) => s.id === popupSizeId) || null
+          : null;
+        const effectiveUnitPrice = selectedSize
+          ? Number(selectedSize.price) || 0
+          : hasActiveSizes
+          ? Math.min(...activeSizes.map((s) => Number(s.price) || 0))
+          : Number(popupItem.price) || 0;
+        const lineTotal = Math.round(effectiveUnitPrice * popupQty * 100) / 100;
 
         return (
           <div
@@ -2757,12 +2900,67 @@ function ActiveCustomerMenuView({
                     )}
                   </div>
                   <span className="text-lg font-extrabold text-emerald-700 tabular-nums shrink-0">
-                    {popupItem.price} {labels.currency}
+                    {hasActiveSizes && !selectedSize
+                      ? isRtl
+                        ? `يبدأ من ${effectiveUnitPrice} ${labels.currency}`
+                        : `From ${effectiveUnitPrice} ${labels.currency}`
+                      : `${effectiveUnitPrice} ${labels.currency}`}
                   </span>
                 </div>
 
                 {!pSoldOut && (
                   <>
+                    {hasActiveSizes && (
+                      <div className="space-y-2">
+                        <p className="text-xs font-extrabold text-slate-800">
+                          {isRtl ? 'اختر الحجم *' : 'Choose Size *'}
+                        </p>
+                        <div className="grid grid-cols-1 gap-2">
+                          {activeSizes.map((sz) => {
+                            const isSelected = selectedSize?.id === sz.id;
+                            return (
+                              <button
+                                key={sz.id}
+                                type="button"
+                                onClick={() => {
+                                  setPopupSizeId(sz.id);
+                                  setPopupSizeError(null);
+                                }}
+                                className={`w-full px-3.5 py-2.5 rounded-xl border-2 flex items-center justify-between text-xs sm:text-sm font-extrabold transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? 'border-slate-900 bg-slate-900 text-white'
+                                    : 'border-slate-200 bg-slate-50 text-slate-800 hover:border-slate-400'
+                                }`}
+                              >
+                                <span className="flex items-center gap-2">
+                                  <span
+                                    className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${
+                                      isSelected
+                                        ? 'border-white bg-white'
+                                        : 'border-slate-400 bg-transparent'
+                                    }`}
+                                  >
+                                    {isSelected && (
+                                      <span className="w-2 h-2 rounded-full bg-slate-900" />
+                                    )}
+                                  </span>
+                                  <span>{sz.name}</span>
+                                </span>
+                                <span className="tabular-nums">
+                                  {sz.price} {labels.currency}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {popupSizeError && (
+                          <p className="text-[11px] font-bold text-red-600">
+                            {popupSizeError}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
                     <div>
                       <label className="block text-xs font-bold text-slate-700 mb-1.5">
                         {isRtl
@@ -2796,7 +2994,7 @@ function ActiveCustomerMenuView({
                         </span>
                         <button
                           type="button"
-                          onClick={() => setPopupQty((q) => q + 1)}
+                          onClick={() => setPopupQty((q) => Math.min(99, q + 1))}
                           className="w-9 h-9 rounded-lg bg-white hover:bg-slate-100 text-slate-900 flex items-center justify-center cursor-pointer shadow-xs"
                         >
                           <Plus className="w-4 h-4" />
@@ -2805,11 +3003,18 @@ function ActiveCustomerMenuView({
 
                       <button
                         type="button"
+                        disabled={hasActiveSizes && !selectedSize}
                         onClick={() => {
-                          addItemToCart(popupItem, popupQty, popupNotes);
+                          if (hasActiveSizes && !selectedSize) {
+                            setPopupSizeError(
+                              isRtl ? 'من فضلك اختر الحجم أولاً' : 'Please select a size first'
+                            );
+                            return;
+                          }
+                          addItemToCart(popupItem, popupQty, popupNotes, selectedSize);
                           setPopupItem(null);
                         }}
-                        className="flex-1 h-11 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer"
+                        className="flex-1 h-11 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer"
                       >
                         <ShoppingBag className="w-4 h-4 shrink-0" />
                         <span>
@@ -3031,8 +3236,9 @@ function ActiveCustomerMenuView({
                         const title = isRtl
                           ? it.nameAr || it.nameEn
                           : it.nameEn || it.nameAr;
+                        const sizePart = it.sizeName ? ` - ${it.sizeName}` : '';
                         const notePart = it.notes ? ` (${it.notes})` : '';
-                        return `${idx + 1}. ${it.quantity}× ${title}${notePart} — ${
+                        return `${idx + 1}. ${title}${sizePart} × ${it.quantity}${notePart} = ${
                           it.price * it.quantity
                         } جنيه`;
                       })
@@ -3150,10 +3356,8 @@ function ActiveCustomerMenuView({
                       whatsappUrl: draftWaUrl,
                       items: cart.map((it) => ({
                         itemId: it.itemId,
-                        nameAr: it.nameAr,
-                        nameEn: it.nameEn,
+                        sizeId: it.sizeId || undefined,
                         quantity: it.quantity,
-                        unitPrice: it.price,
                         notes: it.notes,
                       })),
                     });
@@ -3259,13 +3463,17 @@ function ActiveCustomerMenuView({
                         <div className="min-w-0 flex-1">
                           <p className="text-xs sm:text-sm font-extrabold text-slate-900 truncate">
                             {cName}
+                            {c.sizeName ? ` - ${c.sizeName}` : ''}
                           </p>
                           {c.notes && (
                             <p className="text-[11px] text-amber-700 font-semibold truncate">
                               {c.notes}
                             </p>
                           )}
-                          <p className="text-xs font-bold text-emerald-700 tabular-nums mt-0.5">
+                          <p className="text-[11px] font-semibold text-slate-500 tabular-nums mt-0.5">
+                            {isRtl ? 'سعر الوحدة:' : 'Unit:'} {c.price} {labels.currency} × {c.quantity}
+                          </p>
+                          <p className="text-xs font-extrabold text-emerald-700 tabular-nums">
                             {c.price * c.quantity} {labels.currency}
                           </p>
                         </div>

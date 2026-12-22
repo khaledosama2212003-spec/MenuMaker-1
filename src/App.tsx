@@ -384,6 +384,57 @@ export default function App() {
       return null;
     }
 
+    // Validate product sizes when enabled for any item
+    for (const cat of draftMenu.categories || []) {
+      for (const it of cat.items || []) {
+        if (!it.hasSizes) continue;
+        const label = it.nameAr || it.nameEn || 'صنف بدون اسم';
+        const sizes = it.sizes || [];
+        const activeSizes = sizes.filter((s) => s.isActive !== false);
+        if (activeSizes.length === 0) {
+          setValidationError(
+            lang === 'ar'
+              ? `الصنف "${label}": يجب تفعيل حجم واحد على الأقل عندما تكون الأحجام مفعلة`
+              : `"${label}": enable at least one size when sizes are active`
+          );
+          return null;
+        }
+        const seenNames = new Set<string>();
+        for (const sz of sizes) {
+          const cleanName = (sz.name || '').trim();
+          const isAct = sz.isActive !== false;
+          if (isAct && !cleanName) {
+            setValidationError(
+              lang === 'ar'
+                ? `الصنف "${label}": يرجى كتابة اسم لكل حجم مفعل`
+                : `"${label}": every active size needs a name`
+            );
+            return null;
+          }
+          if (cleanName) {
+            const key = cleanName.toLowerCase();
+            if (seenNames.has(key)) {
+              setValidationError(
+                lang === 'ar'
+                  ? `الصنف "${label}": ممنوع تكرار اسم الحجم "${cleanName}"`
+                  : `"${label}": duplicate size name "${cleanName}"`
+              );
+              return null;
+            }
+            seenNames.add(key);
+          }
+          if (isAct && (!Number.isFinite(Number(sz.price)) || Number(sz.price) <= 0)) {
+            setValidationError(
+              lang === 'ar'
+                ? `الصنف "${label}": سعر الحجم "${cleanName}" يجب أن يكون أكبر من صفر`
+                : `"${label}": size "${cleanName}" price must be greater than 0`
+            );
+            return null;
+          }
+        }
+      }
+    }
+
     setValidationError(null);
     const existingOtherCodes = clients
       .filter((c) => (c.id || c.shortCode) !== activeClientId)

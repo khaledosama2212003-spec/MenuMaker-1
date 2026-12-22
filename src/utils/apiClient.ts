@@ -602,10 +602,8 @@ export async function apiSubmitOrder(payload: {
   whatsappUrl: string;
   items: Array<{
     itemId: string;
-    nameAr: string;
-    nameEn: string;
+    sizeId?: string;
     quantity: number;
-    unitPrice: number;
     notes?: string;
   }>;
 }): Promise<{ ok: boolean; order?: MenuOrder; error?: string }> {
@@ -617,11 +615,26 @@ export async function apiSubmitOrder(payload: {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.ok) {
-      return { ok: false, error: data?.error || 'Failed to save order' };
+      return { ok: false, error: data?.error || 'تعذر حفظ الطلب' };
     }
     return { ok: true, order: data.order as MenuOrder };
   } catch (err: any) {
-    return { ok: false, error: err?.message || 'Network error saving order' };
+    return { ok: false, error: err?.message || 'خطأ في الاتصال بالخادم أثناء حفظ الطلب' };
+  }
+}
+
+export async function apiFetchOrderedSizeIds(): Promise<string[]> {
+  try {
+    const res = await fetch(`/api/product-sizes/ordered?_t=${Date.now()}`, {
+      cache: 'no-store',
+      credentials: 'include',
+      headers: getAdminAuthHeaders(),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.sizeIds) ? (data.sizeIds as string[]) : [];
+  } catch {
+    return [];
   }
 }
 
