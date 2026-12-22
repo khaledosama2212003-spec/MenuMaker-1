@@ -11,3 +11,8 @@ database_id = "1d07bf43-a9ce-4cc6-9741-bd1349033c5f"
 [[r2_buckets]]
 binding = "IMAGES"
 bucket_name = "nimr-images"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "menumaker-images"
+

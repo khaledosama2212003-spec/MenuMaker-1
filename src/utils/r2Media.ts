@@ -30,19 +30,75 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+function dataUrlToBlob(dataUrl: string): Blob {
+  const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/s);
+  if (!match) {
+    throw new Error('صيغة الصورة غير صالحة');
+  }
+  const mime = match[1].toLowerCase();
+  const binary = atob(match[2]);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
 export async function uploadMediaToR2(
   fileOrDataUrl: Blob | File | string,
   folder: MediaFolder = 'uploads',
   filenameHint?: string
 ): Promise<MediaUploadResult> {
+  const fileName =
+    filenameHint ||
+    (fileOrDataUrl instanceof File ? fileOrDataUrl.name : 'image.jpg');
+
+  const isVideo =
+    typeof fileOrDataUrl === 'string'
+      ? fileOrDataUrl.startsWith('data:video/')
+      : (fileOrDataUrl.type || '').toLowerCase().startsWith('video/');
+
+  if (!isVideo) {
+    const blob =
+      typeof fileOrDataUrl === 'string'
+        ? dataUrlToBlob(fileOrDataUrl)
+        : fileOrDataUrl;
+
+    const formData = new FormData();
+    formData.append('file', blob, fileName);
+
+    const res = await fetch('/api/upload', {
+      method: 'POST',
+      credentials: 'include',
+      headers: getAdminAuthHeaders({
+        'X-Requested-With': 'XMLHttpRequest',
+      }),
+      body: formData,
+    });
+
+    const data = (await res.json().catch(() => ({}))) as {
+      url?: string;
+      key?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.url) {
+      throw new Error(data.error || 'فشل رفع الصورة على Cloudflare R2');
+    }
+
+    return {
+      secure_url: data.url,
+      optimized_url: data.url,
+      public_id: data.key || data.url,
+      folder,
+      bytes: blob.size,
+      contentType: blob.type || undefined,
+    };
+  }
+
   const dataUrl =
     typeof fileOrDataUrl === 'string'
       ? fileOrDataUrl
       : await blobToDataUrl(fileOrDataUrl);
-
-  const fileName =
-    filenameHint ||
-    (fileOrDataUrl instanceof File ? fileOrDataUrl.name : 'media');
 
   const contentType =
     typeof fileOrDataUrl === 'string'

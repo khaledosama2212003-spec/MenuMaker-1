@@ -372,23 +372,79 @@ export async function ensureD1Schema(
     for (const stmt of D1_SCHEMA_STATEMENTS) {
       await db.prepare(stmt).run();
     }
-    try {
-      const info = await db.prepare(`PRAGMA table_info(menus)`).all<{
-        name?: string;
-      }>();
-      const hasMenuStatus = (info.results || []).some(
-        (r) => String(r.name || '') === 'menu_status'
-      );
-      if (!hasMenuStatus) {
-        await db
-          .prepare(
-            `ALTER TABLE menus ADD COLUMN menu_status TEXT DEFAULT 'active'`
-          )
-          .run();
+    const ensureColumns = async (
+      tableName: 'users' | 'admins' | 'menus',
+      columns: Array<{ name: string; alterSql: string }>
+    ) => {
+      try {
+        const info = await db
+          .prepare(`PRAGMA table_info(${tableName})`)
+          .all<{ name?: string }>();
+        const existing = new Set(
+          (info.results || []).map((r) => String(r.name || '').toLowerCase())
+        );
+        for (const col of columns) {
+          if (!existing.has(col.name.toLowerCase())) {
+            await db.prepare(col.alterSql).run();
+          }
+        }
+      } catch {
+        // Ignore if already added or unsupported
       }
-    } catch {
-      // Ignore if already added or unsupported
-    }
+    };
+
+    await ensureColumns('users', [
+      {
+        name: 'name',
+        alterSql: `ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
+      },
+      {
+        name: 'role',
+        alterSql: `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
+      },
+      {
+        name: 'password_hash',
+        alterSql: `ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
+      },
+      {
+        name: 'created_at',
+        alterSql: `ALTER TABLE users ADD COLUMN created_at TEXT DEFAULT ''`,
+      },
+      {
+        name: 'updated_at',
+        alterSql: `ALTER TABLE users ADD COLUMN updated_at TEXT DEFAULT ''`,
+      },
+    ]);
+
+    await ensureColumns('admins', [
+      {
+        name: 'name',
+        alterSql: `ALTER TABLE admins ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
+      },
+      {
+        name: 'role',
+        alterSql: `ALTER TABLE admins ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
+      },
+      {
+        name: 'password_hash',
+        alterSql: `ALTER TABLE admins ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
+      },
+      {
+        name: 'created_at',
+        alterSql: `ALTER TABLE admins ADD COLUMN created_at TEXT DEFAULT ''`,
+      },
+      {
+        name: 'updated_at',
+        alterSql: `ALTER TABLE admins ADD COLUMN updated_at TEXT DEFAULT ''`,
+      },
+    ]);
+
+    await ensureColumns('menus', [
+      {
+        name: 'menu_status',
+        alterSql: `ALTER TABLE menus ADD COLUMN menu_status TEXT DEFAULT 'active'`,
+      },
+    ]);
 
     await seedPrimaryOwnerIfNeeded(db, env);
     d1SchemaReady = true;

@@ -56,6 +56,7 @@ interface R2Bucket {
 interface CloudflareEnv {
   DB?: D1Database;
   IMAGES?: R2Bucket;
+  BUCKET?: R2Bucket;
   ADMIN_EMAIL?: string;
   ADMIN_PASSWORD?: string;
   OWNER_EMAIL?: string;
@@ -497,17 +498,80 @@ async function ensureSchemaAndSeed(env: CloudflareEnv): Promise<D1Database> {
     for (const stmt of D1_SCHEMA_STATEMENTS) {
       await db.prepare(stmt).run();
     }
-    try {
-      const info = await db.prepare(`PRAGMA table_info(menus)`).all<{ name?: string }>();
-      const hasMenuStatus = (info.results || []).some(
-        (r) => String(r.name || '') === 'menu_status'
-      );
-      if (!hasMenuStatus) {
-        await db.prepare(`ALTER TABLE menus ADD COLUMN menu_status TEXT DEFAULT 'active'`).run();
+    const ensureColumns = async (
+      tableName: 'users' | 'admins' | 'menus',
+      columns: Array<{ name: string; alterSql: string }>
+    ) => {
+      try {
+        const info = await db
+          .prepare(`PRAGMA table_info(${tableName})`)
+          .all<{ name?: string }>();
+        const existing = new Set(
+          (info.results || []).map((r) => String(r.name || '').toLowerCase())
+        );
+        for (const col of columns) {
+          if (!existing.has(col.name.toLowerCase())) {
+            await db.prepare(col.alterSql).run();
+          }
+        }
+      } catch {
+        // Ignore if already added or unsupported
       }
-    } catch {
-      // Ignore if column already exists
-    }
+    };
+
+    await ensureColumns('users', [
+      {
+        name: 'name',
+        alterSql: `ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
+      },
+      {
+        name: 'role',
+        alterSql: `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
+      },
+      {
+        name: 'password_hash',
+        alterSql: `ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
+      },
+      {
+        name: 'created_at',
+        alterSql: `ALTER TABLE users ADD COLUMN created_at TEXT DEFAULT ''`,
+      },
+      {
+        name: 'updated_at',
+        alterSql: `ALTER TABLE users ADD COLUMN updated_at TEXT DEFAULT ''`,
+      },
+    ]);
+
+    await ensureColumns('admins', [
+      {
+        name: 'name',
+        alterSql: `ALTER TABLE admins ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
+      },
+      {
+        name: 'role',
+        alterSql: `ALTER TABLE admins ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
+      },
+      {
+        name: 'password_hash',
+        alterSql: `ALTER TABLE admins ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
+      },
+      {
+        name: 'created_at',
+        alterSql: `ALTER TABLE admins ADD COLUMN created_at TEXT DEFAULT ''`,
+      },
+      {
+        name: 'updated_at',
+        alterSql: `ALTER TABLE admins ADD COLUMN updated_at TEXT DEFAULT ''`,
+      },
+    ]);
+
+    await ensureColumns('menus', [
+      {
+        name: 'menu_status',
+        alterSql: `ALTER TABLE menus ADD COLUMN menu_status TEXT DEFAULT 'active'`,
+      },
+    ]);
+
     schemaReadyFor = db;
   }
 
@@ -1380,6 +1444,13 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         const parts = publicId.split('/');
         if (parts.length === 2 && ALLOWED_FOLDERS.has(parts[0]) && sanitizeFilename(parts[1])) {
           await env.IMAGES.delete(`${parts[0]}/${sanitizeFilename(parts[1])}`);
+          r2Deleted = true;
+        }
+      }
+      if (env.BUCKET) {
+        const cleanKey = publicId.replace(/^\/api\/files\//, '');
+        if (/^[a-zA-Z0-9._-]+$/.test(cleanKey) && !cleanKey.includes('..')) {
+          await env.BUCKET.delete(cleanKey);
           r2Deleted = true;
         }
       }
