@@ -56,6 +56,18 @@ function setNoStoreHeaders(res: express.Response) {
   res.setHeader('Surrogate-Control', 'no-store');
 }
 
+function getErrorStatus(err: unknown, fallback = 500): number {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (
+    msg.includes('not configured') ||
+    msg.includes('unavailable') ||
+    msg.includes('غير مربوطة')
+  ) {
+    return 503;
+  }
+  return fallback;
+}
+
 export function createApiRouter() {
   const router = express.Router();
   router.use((req, _res, next) => {
@@ -77,9 +89,9 @@ export function createApiRouter() {
   router.get('/health', async (_req, res) => {
     try {
       const health = await dbGetHealth();
-      res.json(health);
+      res.status(health.ok ? 200 : 503).json(health);
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'Health error' });
+      res.status(503).json({ ok: false, error: err?.message || 'Health error' });
     }
   });
 
@@ -93,7 +105,9 @@ export function createApiRouter() {
       const status = await getAdminAuthStatus(token, cookieToken);
       res.json(status);
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Auth status failed' });
+      res
+        .status(getErrorStatus(err))
+        .json({ error: err?.message || 'Auth status failed' });
     }
   });
 
@@ -111,7 +125,9 @@ export function createApiRouter() {
       }
       return res.json(result);
     } catch (err: any) {
-      return res.status(500).json({ ok: false, error: err?.message || 'Setup failed' });
+      return res
+        .status(getErrorStatus(err))
+        .json({ ok: false, error: err?.message || 'Setup failed' });
     }
   });
 
@@ -128,7 +144,9 @@ export function createApiRouter() {
       }
       return res.json(result);
     } catch (err: any) {
-      return res.status(500).json({ ok: false, error: err?.message || 'Login failed' });
+      return res
+        .status(getErrorStatus(err))
+        .json({ ok: false, error: err?.message || 'Login failed' });
     }
   });
 
@@ -377,7 +395,7 @@ export function createApiRouter() {
         storage: stored.storage,
       });
     } catch (err: any) {
-      return res.status(500).json({
+      return res.status(getErrorStatus(err)).json({
         ok: false,
         error: err?.message || 'Failed to upload media to R2',
       });
@@ -395,7 +413,9 @@ export function createApiRouter() {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       return res.send(media.bytes);
     } catch (err: any) {
-      return res.status(500).json({ error: err?.message || 'Failed to read media' });
+      return res
+        .status(getErrorStatus(err))
+        .json({ error: err?.message || 'Failed to read media' });
     }
   });
 
@@ -408,7 +428,9 @@ export function createApiRouter() {
       const result = await dbDeleteMedia(publicId);
       return res.json({ ok: true, ...result });
     } catch (err: any) {
-      return res.status(500).json({ error: err?.message || 'Failed to delete media' });
+      return res
+        .status(getErrorStatus(err))
+        .json({ error: err?.message || 'Failed to delete media' });
     }
   });
 

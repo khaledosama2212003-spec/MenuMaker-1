@@ -82,8 +82,8 @@ async function ensureInitialOwnerSeeded(): Promise<{
   name: string;
   passwordHash: string;
 } | null> {
-  const userCount = await dbCountUsers().catch(() => 0);
-  const dbOwner = await dbGetOwnerAdmin().catch(() => null);
+  const userCount = await dbCountUsers();
+  const dbOwner = await dbGetOwnerAdmin();
 
   if (userCount > 0 && dbOwner) {
     return {
@@ -102,7 +102,7 @@ async function ensureInitialOwnerSeeded(): Promise<{
         email: envEmail,
         name: 'Admin',
         passwordHash,
-      }).catch(() => undefined);
+      });
       await dbSetAdminCredential('admin_password_hash', passwordHash).catch(
         () => undefined
       );

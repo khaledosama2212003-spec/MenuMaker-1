@@ -1,5 +1,4 @@
 import crypto from 'crypto';
-import fs from 'fs';
 import path from 'path';
 
 // Minimal Cloudflare R2 runtime interfaces (zero external dependencies)
@@ -59,6 +58,9 @@ const EXTENSION_TO_MIME = new Map<string, string>([
 
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
 export const MAX_VIDEO_BYTES = 25 * 1024 * 1024; // 25 MB
+
+const R2_NOT_CONFIGURED_ERROR =
+  'Cloudflare R2 binding (IMAGES) is not configured. Bind your R2 bucket as IMAGES in Cloudflare Pages/Workers settings.';
 
 let activeR2Bucket: R2Bucket | null = null;
 
@@ -158,52 +160,27 @@ export function parseMediaKey(key: string): { folder: MediaFolder; filename: str
   return { folder, filename };
 }
 
-function getLocalMediaRoot(): string {
-  const preferTmp = process.env.VERCEL === '1' || process.env.VERCEL === 'true';
-  const root = preferTmp
-    ? '/tmp/r2_media'
-    : path.resolve(process.cwd(), '.data', 'r2_media');
-  if (!fs.existsSync(root)) {
-    fs.mkdirSync(root, { recursive: true });
-  }
-  return path.resolve(root);
-}
-
-function resolveLocalMediaFile(folder: MediaFolder, filename: string): string | null {
-  const root = getLocalMediaRoot();
-  const folderDir = path.resolve(root, folder);
-  const filePath = path.resolve(folderDir, filename);
-  if (!filePath.startsWith(root + path.sep)) return null;
-  return filePath;
-}
-
 export async function putMediaObject(
   key: string,
   bytes: Uint8Array,
   contentType: string
-): Promise<{ storage: 'r2' | 'local'; key: string }> {
+): Promise<{ storage: 'r2'; key: string }> {
   const parsed = parseMediaKey(key);
   if (!parsed) {
     throw new Error('Invalid media key');
   }
   const normalizedKey = `${parsed.folder}/${parsed.filename}`;
   const bucket = getR2Bucket();
-  if (bucket) {
-    await bucket.put(normalizedKey, bytes, {
-      httpMetadata: {
-        contentType,
-        cacheControl: 'public, max-age=31536000, immutable',
-      },
-    });
-    return { storage: 'r2', key: normalizedKey };
+  if (!bucket) {
+    throw new Error(R2_NOT_CONFIGURED_ERROR);
   }
-
-  // Local preview fallback ONLY when Cloudflare R2 (env.IMAGES) is not bound
-  const filePath = resolveLocalMediaFile(parsed.folder, parsed.filename);
-  if (!filePath) throw new Error('Invalid local media path');
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, Buffer.from(bytes));
-  return { storage: 'local', key: normalizedKey };
+  await bucket.put(normalizedKey, bytes, {
+    httpMetadata: {
+      contentType,
+      cacheControl: 'public, max-age=31536000, immutable',
+    },
+  });
+  return { storage: 'r2', key: normalizedKey };
 }
 
 export async function getMediaObject(
@@ -218,21 +195,15 @@ export async function getMediaObject(
   const fallbackMime = EXTENSION_TO_MIME.get(ext) || 'application/octet-stream';
 
   const bucket = getR2Bucket();
-  if (bucket) {
-    const obj = await bucket.get(key);
-    if (!obj) return null;
-    const arrBuf = await obj.arrayBuffer();
-    return {
-      bytes: Buffer.from(arrBuf),
-      contentType: obj.httpMetadata?.contentType || fallbackMime,
-    };
+  if (!bucket) {
+    throw new Error(R2_NOT_CONFIGURED_ERROR);
   }
-
-  const filePath = resolveLocalMediaFile(folderRaw, filename);
-  if (!filePath || !fs.existsSync(filePath)) return null;
+  const obj = await bucket.get(key);
+  if (!obj) return null;
+  const arrBuf = await obj.arrayBuffer();
   return {
-    bytes: fs.readFileSync(filePath),
-    contentType: fallbackMime,
+    bytes: Buffer.from(arrBuf),
+    contentType: obj.httpMetadata?.contentType || fallbackMime,
   };
 }
 
@@ -241,15 +212,9 @@ export async function deleteMediaObject(key: string): Promise<boolean> {
   if (!parsed) return false;
   const normalizedKey = `${parsed.folder}/${parsed.filename}`;
   const bucket = getR2Bucket();
-  if (bucket) {
-    await bucket.delete(normalizedKey);
-    return true;
+  if (!bucket) {
+    throw new Error(R2_NOT_CONFIGURED_ERROR);
   }
-
-  const filePath = resolveLocalMediaFile(parsed.folder, parsed.filename);
-  if (filePath && fs.existsSync(filePath)) {
-    fs.unlinkSync(filePath);
-    return true;
-  }
-  return false;
+  await bucket.delete(normalizedKey);
+  return true;
 }

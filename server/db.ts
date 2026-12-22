@@ -1,5 +1,3 @@
-import fs from 'fs';
-import path from 'path';
 import {
   d1CountUsers,
   d1CreateOrder,
@@ -28,6 +26,15 @@ import { deleteMediaObject, isR2Configured } from './r2.js';
 
 export type ServerMenuStatus = 'active' | 'paused' | 'closed';
 
+const D1_NOT_CONFIGURED_ERROR =
+  'Cloudflare D1 binding (DB) is not configured. Bind your D1 database as DB in Cloudflare Pages/Workers settings.';
+
+function requireD1Configured(): void {
+  if (!isD1Configured()) {
+    throw new Error(D1_NOT_CONFIGURED_ERROR);
+  }
+}
+
 export function resolveServerMenuStatus(menu: any): ServerMenuStatus {
   if (
     menu?.menuStatus === 'active' ||
@@ -40,102 +47,12 @@ export function resolveServerMenuStatus(menu: any): ServerMenuStatus {
 }
 
 export async function ensureMigrated(): Promise<{
-  mode: 'd1' | 'file';
+  mode: 'd1';
   connected: boolean;
 }> {
-  if (isD1Configured()) {
-    await ensureD1Schema();
-    return { mode: 'd1', connected: true };
-  }
-  return { mode: 'file', connected: true };
-}
-
-// Local JSON file persistence fallback ONLY when Cloudflare D1 (env.DB) is not bound (e.g. local Vite preview)
-interface LocalStoreShape {
-  menus: Record<string, any>;
-  trashed: Record<string, { menu: any; deletedAt: number }>;
-  templateSettings: Record<string, any>;
-  images: Record<string, any>;
-  siteSettings: Record<string, string>;
-  adminCredentials: Record<string, string>;
-  users?: Array<{
-    id: string;
-    email: string;
-    name: string;
-    role: 'owner' | 'admin';
-    passwordHash: string;
-  }>;
-  admins?: Array<{
-    id: string;
-    email: string;
-    name: string;
-    role: 'owner' | 'admin';
-    passwordHash: string;
-  }>;
-  orders?: ServerOrderRecord[];
-}
-
-function getLocalStorePath(): string {
-  const preferTmp = process.env.VERCEL === '1' || process.env.VERCEL === 'true';
-  if (preferTmp) return '/tmp/menu_maker_db.json';
-  const dir = path.resolve(process.cwd(), '.data');
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  return path.join(dir, 'menu_maker_db.json');
-}
-
-export function readLocalStore(): LocalStoreShape {
-  try {
-    const file = getLocalStorePath();
-    if (!fs.existsSync(file)) {
-      return {
-        menus: {},
-        trashed: {},
-        templateSettings: {},
-        images: {},
-        siteSettings: {},
-        adminCredentials: {},
-        users: [],
-        admins: [],
-        orders: [],
-      };
-    }
-    const raw = fs.readFileSync(file, 'utf-8');
-    const parsed = JSON.parse(raw);
-    return {
-      menus: parsed.menus || {},
-      trashed: parsed.trashed || {},
-      templateSettings: parsed.templateSettings || {},
-      images: parsed.images || {},
-      siteSettings: parsed.siteSettings || {},
-      adminCredentials: parsed.adminCredentials || {},
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-      admins: Array.isArray(parsed.admins) ? parsed.admins : [],
-      orders: Array.isArray(parsed.orders) ? parsed.orders : [],
-    };
-  } catch {
-    return {
-      menus: {},
-      trashed: {},
-      templateSettings: {},
-      images: {},
-      siteSettings: {},
-      adminCredentials: {},
-      users: [],
-      admins: [],
-      orders: [],
-    };
-  }
-}
-
-export function writeLocalStore(store: LocalStoreShape): void {
-  try {
-    const file = getLocalStorePath();
-    fs.writeFileSync(file, JSON.stringify(store, null, 2), 'utf-8');
-  } catch {
-    // Ignore write failure on read-only FS
-  }
+  requireD1Configured();
+  await ensureD1Schema();
+  return { mode: 'd1', connected: true };
 }
 
 export function extractImagesFromMenu(menu: any): Array<{
@@ -227,30 +144,31 @@ export function extractImagesFromMenu(menu: any): Array<{
 }
 
 export async function dbGetHealth() {
-  if (isD1Configured()) {
-    let connected = true;
-    let error: string | undefined;
-    try {
-      const db = await ensureD1Schema();
-      await db?.prepare('SELECT 1 AS ok').first();
-    } catch (err: any) {
-      connected = false;
-      error = err?.message || 'Cloudflare D1 connection failed';
-    }
+  if (!isD1Configured()) {
     return {
-      ok: connected,
+      ok: false,
       dbMode: 'd1' as const,
-      d1Configured: true,
+      d1Configured: false,
       r2Configured: isR2Configured(),
-      error,
+      error: D1_NOT_CONFIGURED_ERROR,
     };
   }
 
+  let connected = true;
+  let error: string | undefined;
+  try {
+    const db = await ensureD1Schema();
+    await db?.prepare('SELECT 1 AS ok').first();
+  } catch (err: any) {
+    connected = false;
+    error = err?.message || 'Cloudflare D1 connection failed';
+  }
   return {
-    ok: true,
-    dbMode: 'file' as const,
-    d1Configured: false,
+    ok: connected,
+    dbMode: 'd1' as const,
+    d1Configured: true,
     r2Configured: isR2Configured(),
+    error,
   };
 }
 
@@ -258,33 +176,15 @@ export async function dbListMenus(): Promise<{
   menus: any[];
   trashed: Array<{ menu: any; deletedAt: number }>;
 }> {
-  if (isD1Configured()) {
-    return d1ListMenus();
-  }
-  const store = readLocalStore();
-  const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
-  const now = Date.now();
-  const trashed = Object.values(store.trashed).filter(
-    (entry) => now - entry.deletedAt < sevenDaysMs
-  );
-  return {
-    menus: Object.values(store.menus),
-    trashed,
-  };
+  requireD1Configured();
+  return d1ListMenus();
 }
 
 export async function dbGetMenuByShortCode(
   shortCode: string
 ): Promise<any | null> {
-  if (isD1Configured()) {
-    return d1GetMenuByShortCode(shortCode);
-  }
-  const store = readLocalStore();
-  const found =
-    Object.values(store.menus).find((m) => m.shortCode === shortCode) || null;
-  if (!found) return null;
-  const status = resolveServerMenuStatus(found);
-  return { ...found, menuStatus: status, isActive: status === 'active' };
+  requireD1Configured();
+  return d1GetMenuByShortCode(shortCode);
 }
 
 export async function dbUpdateMenuStatus(
@@ -292,34 +192,9 @@ export async function dbUpdateMenuStatus(
   menuStatus: ServerMenuStatus,
   fallbackMenu?: any
 ): Promise<any | null> {
-  if (isD1Configured()) {
-    const updated = await d1UpdateMenuStatus(idOrCode, menuStatus);
-    if (updated) return updated;
-    if (fallbackMenu) {
-      return dbUpsertMenu({
-        ...fallbackMenu,
-        id: fallbackMenu.id || idOrCode,
-        menuStatus,
-        isActive: menuStatus === 'active',
-      });
-    }
-    return null;
-  }
-
-  const store = readLocalStore();
-  const matchKey = Object.keys(store.menus).find(
-    (k) => k === idOrCode || store.menus[k]?.shortCode === idOrCode
-  );
-  if (matchKey) {
-    const next = {
-      ...store.menus[matchKey],
-      menuStatus,
-      isActive: menuStatus === 'active',
-    };
-    store.menus[matchKey] = next;
-    writeLocalStore(store);
-    return next;
-  }
+  requireD1Configured();
+  const updated = await d1UpdateMenuStatus(idOrCode, menuStatus);
+  if (updated) return updated;
   if (fallbackMenu) {
     return dbUpsertMenu({
       ...fallbackMenu,
@@ -332,6 +207,7 @@ export async function dbUpdateMenuStatus(
 }
 
 export async function dbUpsertMenu(menu: any): Promise<any> {
+  requireD1Configured();
   const menuId = menu.id || menu.shortCode || `client-${Date.now()}`;
   const shortCode = menu.shortCode || menuId;
   const status = resolveServerMenuStatus(menu);
@@ -342,74 +218,35 @@ export async function dbUpsertMenu(menu: any): Promise<any> {
     menuStatus: status,
     isActive: status === 'active',
   };
-
-  if (isD1Configured()) {
-    return d1UpsertMenu(normalized, extractImagesFromMenu(normalized));
-  }
-
-  const store = readLocalStore();
-  store.menus[menuId] = normalized;
-  delete store.trashed[menuId];
-  for (const img of extractImagesFromMenu(normalized)) {
-    store.images[img.public_id] = img;
-  }
-  writeLocalStore(store);
-  return normalized;
+  return d1UpsertMenu(normalized, extractImagesFromMenu(normalized));
 }
 
 export async function dbTrashMenus(menuIds: string[]): Promise<void> {
   if (menuIds.length === 0) return;
-  if (isD1Configured()) {
-    await d1TrashMenus(menuIds);
-    return;
-  }
-  const now = Date.now();
-  const store = readLocalStore();
-  for (const id of menuIds) {
-    if (store.menus[id]) {
-      store.trashed[id] = { menu: store.menus[id], deletedAt: now };
-      delete store.menus[id];
-    }
-  }
-  writeLocalStore(store);
+  requireD1Configured();
+  await d1TrashMenus(menuIds);
 }
 
 export async function dbRestoreMenu(menuId: string): Promise<void> {
-  if (isD1Configured()) {
-    await d1RestoreMenu(menuId);
-    return;
-  }
-  const store = readLocalStore();
-  if (store.trashed[menuId]) {
-    store.menus[menuId] = store.trashed[menuId].menu;
-    delete store.trashed[menuId];
-    writeLocalStore(store);
-  }
+  requireD1Configured();
+  await d1RestoreMenu(menuId);
 }
 
 export async function dbPermanentDeleteMenu(menuId: string): Promise<void> {
-  if (isD1Configured()) {
-    await d1PermanentDeleteMenu(menuId);
-    return;
-  }
-  const store = readLocalStore();
-  delete store.trashed[menuId];
-  delete store.menus[menuId];
-  writeLocalStore(store);
+  requireD1Configured();
+  await d1PermanentDeleteMenu(menuId);
 }
 
 export async function dbGetAllTemplateSettings(): Promise<Record<string, any>> {
-  if (isD1Configured()) {
-    return d1GetAllTemplateSettings();
-  }
-  const store = readLocalStore();
-  return store.templateSettings;
+  requireD1Configured();
+  return d1GetAllTemplateSettings();
 }
 
 export async function dbSaveTemplateSettings(
   templateId: string,
   settings: any
 ): Promise<any> {
+  requireD1Configured();
   const payload = {
     template_id: templateId,
     colors: settings.colors || {},
@@ -419,57 +256,33 @@ export async function dbSaveTemplateSettings(
     backgrounds: settings.backgrounds || {},
     updated_at: new Date().toISOString(),
   };
-
-  if (isD1Configured()) {
-    return d1SaveTemplateSettings(templateId, payload);
-  }
-
-  const store = readLocalStore();
-  store.templateSettings[templateId] = payload;
-  writeLocalStore(store);
-  return payload;
+  return d1SaveTemplateSettings(templateId, payload);
 }
 
 export async function dbGetSiteSetting(key: string): Promise<string | null> {
-  if (isD1Configured()) {
-    return d1GetSetting(key);
-  }
-  const store = readLocalStore();
-  return store.siteSettings[key] ?? null;
+  requireD1Configured();
+  return d1GetSetting(key);
 }
 
 export async function dbSetSiteSetting(
   key: string,
   value: string
 ): Promise<void> {
-  if (isD1Configured()) {
-    await d1SetSetting(key, value);
-    return;
-  }
-  const store = readLocalStore();
-  store.siteSettings[key] = value;
-  writeLocalStore(store);
+  requireD1Configured();
+  await d1SetSetting(key, value);
 }
 
 export async function dbGetAdminCredential(key: string): Promise<string | null> {
-  if (isD1Configured()) {
-    return d1GetAdminCredential(key);
-  }
-  const store = readLocalStore();
-  return store.adminCredentials[key] ?? null;
+  requireD1Configured();
+  return d1GetAdminCredential(key);
 }
 
 export async function dbSetAdminCredential(
   key: string,
   value: string
 ): Promise<void> {
-  if (isD1Configured()) {
-    await d1SetAdminCredential(key, value);
-    return;
-  }
-  const store = readLocalStore();
-  store.adminCredentials[key] = value;
-  writeLocalStore(store);
+  requireD1Configured();
+  await d1SetAdminCredential(key, value);
 }
 
 export async function dbDeleteMedia(publicId: string): Promise<{
@@ -477,17 +290,8 @@ export async function dbDeleteMedia(publicId: string): Promise<{
   r2Deleted: boolean;
   storageNote?: string;
 }> {
-  let dbDeleted = false;
-  if (isD1Configured()) {
-    dbDeleted = await d1DeleteImage(publicId);
-  } else {
-    const store = readLocalStore();
-    if (store.images[publicId]) {
-      delete store.images[publicId];
-      writeLocalStore(store);
-      dbDeleted = true;
-    }
-  }
+  requireD1Configured();
+  const dbDeleted = await d1DeleteImage(publicId);
 
   if (!publicId) {
     return { dbDeleted, r2Deleted: false, storageNote: 'No media key provided' };
@@ -607,23 +411,13 @@ export interface ServerAdminRecord {
 }
 
 export async function dbGetOwnerAdmin(): Promise<ServerAdminRecord | null> {
-  if (isD1Configured()) {
-    return d1GetOwnerAdmin();
-  }
-  const store = readLocalStore();
-  return (
-    (store.users || []).find((a) => a.role === 'owner') ||
-    (store.admins || []).find((a) => a.role === 'owner') ||
-    null
-  );
+  requireD1Configured();
+  return d1GetOwnerAdmin();
 }
 
 export async function dbCountUsers(): Promise<number> {
-  if (isD1Configured()) {
-    return d1CountUsers();
-  }
-  const store = readLocalStore();
-  return Math.max((store.users || []).length, (store.admins || []).length);
+  requireD1Configured();
+  return d1CountUsers();
 }
 
 export async function dbUpsertOwnerAdmin(params: {
@@ -631,75 +425,16 @@ export async function dbUpsertOwnerAdmin(params: {
   name?: string;
   passwordHash: string;
 }): Promise<void> {
+  requireD1Configured();
   const email = params.email.trim().toLowerCase();
   const name = (params.name || 'Admin').trim() || 'Admin';
   if (!email) return;
 
-  if (isD1Configured()) {
-    await d1UpsertOwnerAdmin({
-      email,
-      name,
-      passwordHash: params.passwordHash,
-    });
-    return;
-  }
-
-  const store = readLocalStore();
-  const upsertInList = (
-    source: Array<{
-      id: string;
-      email: string;
-      name: string;
-      role: 'owner' | 'admin';
-      passwordHash: string;
-    }>
-  ) => {
-    const ownerIdx = source.findIndex((a) => a.role === 'owner');
-    if (ownerIdx >= 0) {
-      const ownerId = source[ownerIdx].id;
-      return source
-        .filter((a, i) => i === ownerIdx || a.email.toLowerCase() !== email)
-        .map((a) =>
-          a.id === ownerId
-            ? {
-                ...a,
-                email,
-                name,
-                role: 'owner' as const,
-                passwordHash: params.passwordHash || a.passwordHash,
-              }
-            : a
-        );
-    }
-    const list = source.map((a) => ({
-      ...a,
-      role:
-        a.email.toLowerCase() === email
-          ? ('owner' as const)
-          : ('admin' as const),
-    }));
-    const idx = list.findIndex((a) => a.email.toLowerCase() === email);
-    if (idx >= 0) {
-      list[idx] = {
-        ...list[idx],
-        name,
-        role: 'owner',
-        passwordHash: params.passwordHash || list[idx].passwordHash,
-      };
-    } else {
-      list.push({
-        id: 'owner-admin',
-        email,
-        name,
-        role: 'owner',
-        passwordHash: params.passwordHash,
-      });
-    }
-    return list;
-  };
-  store.admins = upsertInList(store.admins || []);
-  store.users = upsertInList(store.users || []);
-  writeLocalStore(store);
+  await d1UpsertOwnerAdmin({
+    email,
+    name,
+    passwordHash: params.passwordHash,
+  });
 }
 
 export type ServerOrderStatus =
@@ -744,42 +479,19 @@ export interface ServerOrderRecord {
 export async function dbCreateOrder(
   order: ServerOrderRecord
 ): Promise<ServerOrderRecord> {
-  if (isD1Configured()) {
-    return d1CreateOrder(order);
-  }
-  const store = readLocalStore();
-  store.orders = [order, ...(store.orders || [])].slice(0, 500);
-  writeLocalStore(store);
-  return order;
+  requireD1Configured();
+  return d1CreateOrder(order);
 }
 
 export async function dbListOrders(): Promise<ServerOrderRecord[]> {
-  if (isD1Configured()) {
-    return d1ListOrders();
-  }
-  const store = readLocalStore();
-  return (store.orders || [])
-    .slice()
-    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  requireD1Configured();
+  return d1ListOrders();
 }
 
 export async function dbUpdateOrderStatus(
   orderId: string,
   status: ServerOrderStatus
 ): Promise<boolean> {
-  if (isD1Configured()) {
-    return d1UpdateOrderStatus(orderId, status);
-  }
-  const store = readLocalStore();
-  const list = store.orders || [];
-  let found = false;
-  store.orders = list.map((o) => {
-    if (o.id === orderId || o.orderNumber === orderId) {
-      found = true;
-      return { ...o, status, updatedAt: new Date().toISOString() };
-    }
-    return o;
-  });
-  if (found) writeLocalStore(store);
-  return found;
+  requireD1Configured();
+  return d1UpdateOrderStatus(orderId, status);
 }
