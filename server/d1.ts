@@ -75,9 +75,12 @@ export function isD1Configured(env?: CloudflareEnv): boolean {
 }
 
 function hashSeedPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${hash}`;
+  const saltHex = crypto.randomBytes(16).toString('hex');
+  const saltBytes = Buffer.from(saltHex, 'hex');
+  const hashHex = crypto
+    .pbkdf2Sync(password, saltBytes, 100_000, 32, 'sha256')
+    .toString('hex');
+  return `pbkdf2$${saltHex}$${hashHex}`;
 }
 
 export const D1_SCHEMA_STATEMENTS = [
@@ -542,9 +545,9 @@ export async function d1GetMenuByShortCode(
   if (!db) return null;
   const row = await db
     .prepare(
-      `SELECT menu_data_json, menu_status, is_active FROM menus WHERE short_code = ? AND deleted_at IS NULL LIMIT 1`
+      `SELECT menu_data_json, menu_status, is_active FROM menus WHERE (short_code = ? OR id = ?) AND deleted_at IS NULL LIMIT 1`
     )
-    .bind(shortCode)
+    .bind(shortCode, shortCode)
     .first<{
       menu_data_json?: string | null;
       menu_status?: string | null;
@@ -627,7 +630,15 @@ export async function d1UpsertMenu(
   if (!db) return normalized;
 
   const menuId = normalized.id;
-  const shortCode = normalized.shortCode;
+  let shortCode = String(normalized.shortCode || menuId).trim() || menuId;
+  const conflict = await db
+    .prepare(`SELECT id FROM menus WHERE short_code = ? AND id != ? LIMIT 1`)
+    .bind(shortCode, menuId)
+    .first<{ id?: string }>();
+  if (conflict?.id) {
+    shortCode = `${shortCode}-${Date.now().toString(36).slice(-4)}`;
+    normalized.shortCode = shortCode;
+  }
   const statements: D1PreparedStatement[] = [];
 
   statements.push(
@@ -918,17 +929,26 @@ export async function d1RestoreMenu(menuId: string): Promise<void> {
 export async function d1PermanentDeleteMenu(menuId: string): Promise<void> {
   const db = await ensureD1Schema();
   if (!db) return;
-  await db.batch([
-    db.prepare(`DELETE FROM products WHERE menu_id = ?`).bind(menuId),
-    db.prepare(`DELETE FROM menu_items WHERE menu_id = ?`).bind(menuId),
-    db.prepare(`DELETE FROM categories WHERE menu_id = ?`).bind(menuId),
-    db.prepare(`DELETE FROM branches WHERE menu_id = ?`).bind(menuId),
-    db.prepare(`DELETE FROM social_links WHERE menu_id = ?`).bind(menuId),
-    db.prepare(`DELETE FROM images WHERE menu_id = ?`).bind(menuId),
-    db
-      .prepare(`DELETE FROM menus WHERE id = ? OR short_code = ?`)
-      .bind(menuId, menuId),
-  ]);
+  const row = await db
+    .prepare(`SELECT id FROM menus WHERE id = ? OR short_code = ? LIMIT 1`)
+    .bind(menuId, menuId)
+    .first<{ id?: string }>();
+  const targetIds = Array.from(
+    new Set([String(row?.id || ''), menuId].filter(Boolean))
+  );
+  const stmts: D1PreparedStatement[] = [];
+  for (const tid of targetIds) {
+    stmts.push(db.prepare(`DELETE FROM products WHERE menu_id = ?`).bind(tid));
+    stmts.push(db.prepare(`DELETE FROM menu_items WHERE menu_id = ?`).bind(tid));
+    stmts.push(db.prepare(`DELETE FROM categories WHERE menu_id = ?`).bind(tid));
+    stmts.push(db.prepare(`DELETE FROM branches WHERE menu_id = ?`).bind(tid));
+    stmts.push(db.prepare(`DELETE FROM social_links WHERE menu_id = ?`).bind(tid));
+    stmts.push(db.prepare(`DELETE FROM images WHERE menu_id = ?`).bind(tid));
+  }
+  stmts.push(
+    db.prepare(`DELETE FROM menus WHERE id = ? OR short_code = ?`).bind(menuId, menuId)
+  );
+  await db.batch(stmts);
 }
 
 export async function d1GetAllTemplateSettings(): Promise<Record<string, any>> {

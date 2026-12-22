@@ -55,21 +55,53 @@ export function getEnvAdminEmail(): string {
     .toLowerCase();
 }
 
+const PBKDF2_ITERATIONS = 100_000;
+
 export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${hash}`;
+  const saltHex = crypto.randomBytes(16).toString('hex');
+  const saltBytes = Buffer.from(saltHex, 'hex');
+  const derived = crypto.pbkdf2Sync(password, saltBytes, PBKDF2_ITERATIONS, 32, 'sha256');
+  return `pbkdf2$${saltHex}$${derived.toString('hex')}`;
 }
 
 export function verifyPasswordHash(password: string, stored: string): boolean {
+  if (!stored) return false;
+  if (stored.startsWith('pbkdf2$')) {
+    const parts = stored.split('$');
+    if (parts.length !== 3) return false;
+    const [, saltHex, expectedHex] = parts;
+    if (!saltHex || !expectedHex) return false;
+    try {
+      const saltBytes = Buffer.from(saltHex, 'hex');
+      const expected = Buffer.from(expectedHex, 'hex');
+      if (saltBytes.length === 0 || expected.length === 0) return false;
+      const derived = crypto.pbkdf2Sync(
+        password,
+        saltBytes,
+        PBKDF2_ITERATIONS,
+        expected.length,
+        'sha256'
+      );
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+
+  // Legacy scrypt salt:hash support
   const parts = stored.split(':');
   if (parts.length !== 2) return false;
   const [salt, expectedHex] = parts;
   if (!salt || !expectedHex) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const expected = Buffer.from(expectedHex, 'hex');
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 
 /**

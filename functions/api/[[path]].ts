@@ -1320,7 +1320,12 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       if (!ext) {
         return jsonResponse({ ok: false, error: `Unsupported file type: ${mimeType}` }, 400);
       }
-      const bytes = base64ToBytes(match[2]);
+      let bytes: Uint8Array;
+      try {
+        bytes = base64ToBytes(match[2]);
+      } catch {
+        return jsonResponse({ ok: false, error: 'Invalid base64 image/video payload' }, 400);
+      }
       const isVideo = mimeType.startsWith('video/');
       const maxBytes = isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
       if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) {
@@ -1461,14 +1466,22 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       if (method === 'GET' && p1 && !p2) {
         const row = await db
           .prepare(
-            `SELECT menu_data_json, menu_status, is_active FROM menus WHERE short_code = ? AND deleted_at IS NULL LIMIT 1`
+            `SELECT menu_data_json, menu_status, is_active FROM menus WHERE (short_code = ? OR id = ?) AND deleted_at IS NULL LIMIT 1`
           )
-          .bind(p1)
+          .bind(p1, p1)
           .first<{ menu_data_json?: string | null; menu_status?: string | null; is_active?: number | null }>();
         if (!row?.menu_data_json) {
           return jsonResponse({ error: 'Menu not found' }, 404, NO_STORE_HEADERS);
         }
-        const parsed = JSON.parse(String(row.menu_data_json));
+        let parsed: Record<string, any> | null = null;
+        try {
+          parsed = JSON.parse(String(row.menu_data_json));
+        } catch {
+          parsed = null;
+        }
+        if (!parsed) {
+          return jsonResponse({ error: 'Menu data invalid or unavailable' }, 404, NO_STORE_HEADERS);
+        }
         const resolvedStatus =
           row.menu_status === 'active' || row.menu_status === 'paused' || row.menu_status === 'closed'
             ? row.menu_status
@@ -1493,8 +1506,57 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
           .prepare(`SELECT id, menu_data_json FROM menus WHERE id = ? OR short_code = ? LIMIT 1`)
           .bind(p1, p1)
           .first<{ id?: string; menu_data_json?: string | null }>();
-        if (!row?.id) return jsonResponse({ error: 'Menu not found' }, 404);
-        const parsed = row.menu_data_json ? JSON.parse(String(row.menu_data_json)) : {};
+        if (!row?.id) {
+          if (body.menu && typeof body.menu === 'object') {
+            const fallbackId = String(body.menu.id || p1);
+            const fallbackCode = String(body.menu.shortCode || fallbackId);
+            const inserted = {
+              ...body.menu,
+              id: fallbackId,
+              shortCode: fallbackCode,
+              menuStatus: statusRaw,
+              isActive: statusRaw === 'active',
+            };
+            await db
+              .prepare(
+                `INSERT INTO menus (
+                  id, short_code, restaurant_name_ar, restaurant_name_en, phone, whatsapp_phone,
+                  is_active, menu_status, deleted_at, menu_data_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(id) DO UPDATE SET
+                  is_active = excluded.is_active,
+                  menu_status = excluded.menu_status,
+                  menu_data_json = excluded.menu_data_json,
+                  updated_at = CURRENT_TIMESTAMP`
+              )
+              .bind(
+                fallbackId,
+                fallbackCode,
+                inserted.restaurantNameAr || '',
+                inserted.restaurantNameEn || '',
+                inserted.phone || '',
+                inserted.whatsappPhone || '',
+                statusRaw === 'active' ? 1 : 0,
+                statusRaw,
+                JSON.stringify(inserted)
+              )
+              .run();
+            return jsonResponse(
+              { ok: true, menuStatus: statusRaw, isActive: statusRaw === 'active', menu: inserted },
+              200,
+              NO_STORE_HEADERS
+            );
+          }
+          return jsonResponse({ error: 'Menu not found' }, 404);
+        }
+        let parsed: Record<string, any> = {};
+        if (row.menu_data_json) {
+          try {
+            parsed = JSON.parse(String(row.menu_data_json));
+          } catch {
+            parsed = {};
+          }
+        }
         const updated = { ...parsed, id: String(row.id), menuStatus: statusRaw, isActive: statusRaw === 'active' };
         await db
           .prepare(
@@ -1524,15 +1586,22 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       if (method === 'DELETE' && p1 && !p2) {
         const denied = await requireAuth(request, db, env);
         if (denied) return denied;
-        await db.batch([
-          db.prepare(`DELETE FROM products WHERE menu_id = ?`).bind(p1),
-          db.prepare(`DELETE FROM menu_items WHERE menu_id = ?`).bind(p1),
-          db.prepare(`DELETE FROM categories WHERE menu_id = ?`).bind(p1),
-          db.prepare(`DELETE FROM branches WHERE menu_id = ?`).bind(p1),
-          db.prepare(`DELETE FROM social_links WHERE menu_id = ?`).bind(p1),
-          db.prepare(`DELETE FROM images WHERE menu_id = ?`).bind(p1),
-          db.prepare(`DELETE FROM menus WHERE id = ? OR short_code = ?`).bind(p1, p1),
-        ]);
+        const found = await db
+          .prepare(`SELECT id FROM menus WHERE id = ? OR short_code = ? LIMIT 1`)
+          .bind(p1, p1)
+          .first<{ id?: string }>();
+        const targetIds = Array.from(new Set([String(found?.id || ''), p1].filter(Boolean)));
+        const deleteStmts: D1PreparedStatement[] = [];
+        for (const tid of targetIds) {
+          deleteStmts.push(db.prepare(`DELETE FROM products WHERE menu_id = ?`).bind(tid));
+          deleteStmts.push(db.prepare(`DELETE FROM menu_items WHERE menu_id = ?`).bind(tid));
+          deleteStmts.push(db.prepare(`DELETE FROM categories WHERE menu_id = ?`).bind(tid));
+          deleteStmts.push(db.prepare(`DELETE FROM branches WHERE menu_id = ?`).bind(tid));
+          deleteStmts.push(db.prepare(`DELETE FROM social_links WHERE menu_id = ?`).bind(tid));
+          deleteStmts.push(db.prepare(`DELETE FROM images WHERE menu_id = ?`).bind(tid));
+        }
+        deleteStmts.push(db.prepare(`DELETE FROM menus WHERE id = ? OR short_code = ?`).bind(p1, p1));
+        await db.batch(deleteStmts);
         return jsonResponse({ ok: true });
       }
 
@@ -1542,7 +1611,14 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         if (denied) return denied;
         const body = await readJsonBody(request);
         const menuId = p1 || body.id || body.shortCode || `client-${Date.now()}`;
-        const shortCode = body.shortCode || menuId;
+        let shortCode = String(body.shortCode || menuId).trim() || menuId;
+        const conflict = await db
+          .prepare(`SELECT id FROM menus WHERE short_code = ? AND id != ? LIMIT 1`)
+          .bind(shortCode, menuId)
+          .first<{ id?: string }>();
+        if (conflict?.id) {
+          shortCode = `${shortCode}-${Date.now().toString(36).slice(-4)}`;
+        }
         const status = resolveMenuStatus(body);
         const normalized: Record<string, any> = {
           ...body,
@@ -2072,13 +2148,48 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       const denied = await requireAuth(request, db, env);
       if (denied) return denied;
       if (method === 'GET' && p1 === 'status') {
+        const DAY_MS = 24 * 60 * 60 * 1000;
+        const THIRTY_DAYS_MS = 30 * DAY_MS;
+        const now = Date.now();
         const lastBackupAt = await getSiteSetting(db, 'last_backup_at');
         const dismissedUntil = await getSiteSetting(db, 'backup_reminder_dismissed_until');
+
+        let firstSeenAt = await getSiteSetting(db, 'first_seen_at');
+        if (!firstSeenAt) {
+          firstSeenAt = new Date(now).toISOString();
+          await setSiteSetting(db, 'first_seen_at', firstSeenAt);
+        }
+
+        let referenceMs: number | null = null;
+        if (lastBackupAt) {
+          const parsed = Date.parse(lastBackupAt);
+          if (!Number.isNaN(parsed)) referenceMs = parsed;
+        } else {
+          let oldestMs = Date.parse(firstSeenAt);
+          const oldestMenuRow = await db
+            .prepare(`SELECT MIN(created_at) AS oldest FROM menus WHERE deleted_at IS NULL`)
+            .first<{ oldest?: string | null }>();
+          if (oldestMenuRow?.oldest) {
+            const ms = Date.parse(String(oldestMenuRow.oldest));
+            if (!Number.isNaN(ms) && (Number.isNaN(oldestMs) || ms < oldestMs)) {
+              oldestMs = ms;
+            }
+          }
+          if (!Number.isNaN(oldestMs)) referenceMs = oldestMs;
+        }
+
+        const elapsedMs = referenceMs !== null ? Math.max(0, now - referenceMs) : 0;
+        const daysSinceLastBackup =
+          lastBackupAt || elapsedMs >= THIRTY_DAYS_MS ? Math.floor(elapsedMs / DAY_MS) : null;
+        const dismissedMs = dismissedUntil ? Date.parse(dismissedUntil) : 0;
+        const isDismissed = !Number.isNaN(dismissedMs) && dismissedMs > now;
+        const shouldRemind = elapsedMs >= THIRTY_DAYS_MS && !isDismissed;
+
         return jsonResponse({
-          lastBackupAt,
-          dismissedUntil,
-          daysSinceLastBackup: null,
-          shouldRemind: false,
+          lastBackupAt: lastBackupAt || null,
+          dismissedUntil: dismissedUntil || null,
+          daysSinceLastBackup,
+          shouldRemind,
         });
       }
       if (method === 'POST' && p1 === 'dismiss-reminder') {

@@ -215,32 +215,50 @@ export default function App() {
     Promise.all([apiFetchMenus(), apiFetchAllTemplateSettings()]).then(
       ([menusRes, settingsRes]) => {
         if (!active) return;
-        if (menusRes && menusRes.menus.length > 0) {
-          setClients((prev) => {
-            const byId = new Map<string, MenuData>();
-            for (const item of prev) {
-              byId.set(item.id || item.shortCode || '', item);
-            }
-            for (const remote of menusRes.menus) {
-              const key = remote.id || remote.shortCode || '';
-              if (key) byId.set(key, remote);
-              if (remote.shortCode) saveMenuToRegistry(remote.shortCode, remote);
-            }
-            return Array.from(byId.values());
-          });
-        }
-        if (menusRes && menusRes.trashed.length > 0) {
-          setTrashedMenus((prev) => {
-            const byId = new Map<string, TrashedMenuItem>();
-            for (const t of prev) {
-              byId.set(t.menu.id || t.menu.shortCode || '', t);
-            }
-            for (const remoteT of menusRes.trashed) {
-              const key = remoteT.menu.id || remoteT.menu.shortCode || '';
-              if (key) byId.set(key, remoteT);
-            }
-            return Array.from(byId.values());
-          });
+        if (menusRes) {
+          const trashedKeys = new Set<string>();
+          for (const remoteT of menusRes.trashed) {
+            if (remoteT.menu.id) trashedKeys.add(remoteT.menu.id);
+            if (remoteT.menu.shortCode) trashedKeys.add(remoteT.menu.shortCode);
+          }
+
+          if (menusRes.menus.length > 0 || menusRes.trashed.length > 0) {
+            setClients((prev) => {
+              const byId = new Map<string, MenuData>();
+              for (const item of prev) {
+                const isTrashed =
+                  (item.id && trashedKeys.has(item.id)) ||
+                  (item.shortCode && trashedKeys.has(item.shortCode)) ||
+                  (item.shortCode && isShortCodeDeleted(item.shortCode));
+                if (isTrashed) continue;
+                const key = item.id || item.shortCode || '';
+                if (key) byId.set(key, item);
+              }
+              for (const remote of menusRes.menus) {
+                const key = remote.id || remote.shortCode || '';
+                if (key) byId.set(key, remote);
+                if (remote.shortCode) {
+                  unmarkCodeDeleted(remote.shortCode);
+                  saveMenuToRegistry(remote.shortCode, remote);
+                }
+              }
+              return Array.from(byId.values());
+            });
+          }
+
+          if (menusRes.trashed.length > 0) {
+            setTrashedMenus((prev) => {
+              const byId = new Map<string, TrashedMenuItem>();
+              for (const t of prev) {
+                byId.set(t.menu.id || t.menu.shortCode || '', t);
+              }
+              for (const remoteT of menusRes.trashed) {
+                const key = remoteT.menu.id || remoteT.menu.shortCode || '';
+                if (key) byId.set(key, remoteT);
+              }
+              return Array.from(byId.values());
+            });
+          }
         }
         if (settingsRes && Object.keys(settingsRes).length > 0) {
           setTemplateSettingsMap((prev) => {

@@ -97,6 +97,26 @@ CREATE TABLE IF NOT EXISTS products (
   created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS menu_items (
+  id TEXT PRIMARY KEY,
+  menu_id TEXT NOT NULL,
+  category_id TEXT NOT NULL,
+  name_ar TEXT NOT NULL DEFAULT '',
+  name_en TEXT NOT NULL DEFAULT '',
+  desc_ar TEXT DEFAULT '',
+  desc_en TEXT DEFAULT '',
+  price REAL NOT NULL DEFAULT 0,
+  old_price REAL,
+  image_url TEXT DEFAULT '',
+  image_public_id TEXT DEFAULT '',
+  is_best_seller INTEGER DEFAULT 0,
+  is_offer INTEGER DEFAULT 0,
+  is_available INTEGER DEFAULT 1,
+  is_enhanced INTEGER DEFAULT 0,
+  sort_order INTEGER DEFAULT 0,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS images (
   id TEXT PRIMARY KEY,
   menu_id TEXT NOT NULL,
@@ -153,4 +173,56 @@ CREATE TABLE IF NOT EXISTS template_settings (
   layout_order TEXT NOT NULL DEFAULT '[]',
   backgrounds TEXT NOT NULL DEFAULT '{}',
   updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL DEFAULT '',
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS site_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL DEFAULT '',
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS admin_credentials (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL DEFAULT '',
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS orders (
+  id TEXT PRIMARY KEY,
+  order_number TEXT NOT NULL,
+  menu_id TEXT NOT NULL,
+  short_code TEXT NOT NULL DEFAULT '',
+  restaurant_name TEXT NOT NULL DEFAULT '',
+  customer_name TEXT NOT NULL,
+  customer_phone TEXT NOT NULL,
+  customer_address TEXT DEFAULT '',
+  order_type TEXT NOT NULL DEFAULT 'delivery',
+  payment_method TEXT NOT NULL DEFAULT 'cash',
+  notes TEXT DEFAULT '',
+  subtotal REAL NOT NULL DEFAULT 0,
+  delivery_fee REAL NOT NULL DEFAULT 0,
+  total REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'new',
+  items_json TEXT NOT NULL DEFAULT '[]',
+  whatsapp_url TEXT DEFAULT '',
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS order_items (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL,
+  item_id TEXT NOT NULL DEFAULT '',
+  name_ar TEXT NOT NULL DEFAULT '',
+  name_en TEXT NOT NULL DEFAULT '',
+  quantity INTEGER NOT NULL DEFAULT 1,
+  unit_price REAL NOT NULL DEFAULT 0,
+  notes TEXT DEFAULT '',
+  line_total REAL NOT NULL DEFAULT 0
 );
