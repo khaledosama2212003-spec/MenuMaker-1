@@ -54,10 +54,13 @@ import { normalizeMediaUrl } from '../utils/r2Media';
 import {
   buildGoogleMapsDirectionsHref,
   buildGoogleMapsHref,
+  buildOrderWhatsAppMessage,
   buildSocialWhatsAppUrl,
   buildTelHref,
   buildWhatsAppHref,
+  computeOrderTotals,
   extractGoogleMapsEmbedSrc,
+  formatOrderAmount,
   formatWhatsAppNumber,
   isRestaurantOpenNow,
   normalizeDiscountCode,
@@ -444,6 +447,11 @@ function ActiveCustomerMenuView({
   const [submittedOrderInfo, setSubmittedOrderInfo] = useState<{
     orderId: string;
     whatsappUrl: string;
+    orderType: OrderType;
+    subtotal: number;
+    discountCode?: string | null;
+    discountAmount: number;
+    deliveryFee: number;
     total: number;
   } | null>(null);
 
@@ -710,22 +718,21 @@ function ActiveCustomerMenuView({
 
   const cartSummary = useMemo(() => {
     const count = cart.reduce((sum, c) => sum + c.quantity, 0);
-    const subtotal =
-      Math.round(cart.reduce((sum, c) => sum + c.price * c.quantity, 0) * 100) /
-      100;
-    const deliveryFee =
+    const rawSubtotal = cart.reduce((sum, c) => sum + c.price * c.quantity, 0);
+    const rawDeliveryFee =
       orderType === 'delivery' && selectedZone
         ? Number(selectedZone.deliveryFee) || 0
         : 0;
-    // Discount always applies to items subtotal only, never to delivery fee
-    const discountAmount = appliedDiscount
-      ? Math.min(subtotal, Math.max(0, Number(appliedDiscount.discountAmount) || 0))
+    const rawDiscount = appliedDiscount
+      ? Number(appliedDiscount.discountAmount) || 0
       : 0;
-    const total = Math.max(
-      0,
-      Math.round((subtotal - discountAmount + deliveryFee) * 100) / 100
-    );
-    return { count, subtotal, discountAmount, deliveryFee, total };
+    const totals = computeOrderTotals({
+      subtotal: rawSubtotal,
+      discountAmount: rawDiscount,
+      deliveryFee: rawDeliveryFee,
+      orderType,
+    });
+    return { count, ...totals };
   }, [cart, orderType, selectedZone, appliedDiscount]);
 
   const handleApplyDiscountCode = async () => {
@@ -3089,9 +3096,42 @@ function ActiveCustomerMenuView({
                     dir="ltr"
                     className="inline-block px-3 py-1 rounded-lg bg-slate-100 text-xs font-mono font-bold text-slate-700"
                   >
-                    #{submittedOrderInfo.orderId.slice(0, 12)} •{' '}
-                    {submittedOrderInfo.total} {labels.currency}
+                    #{submittedOrderInfo.orderId.slice(0, 12)}
                   </p>
+                  <div className="max-w-xs mx-auto rounded-2xl bg-slate-50 border border-slate-200 p-3 space-y-1 text-xs text-start">
+                    <div className="flex items-center justify-between text-slate-600 font-bold">
+                      <span>{isRtl ? 'مجموع الأصناف' : 'Items Subtotal'}</span>
+                      <span className="tabular-nums">
+                        {formatOrderAmount(submittedOrderInfo.subtotal)} {labels.currency}
+                      </span>
+                    </div>
+                    {submittedOrderInfo.discountAmount > 0 && (
+                      <div className="flex items-center justify-between text-emerald-700 font-extrabold">
+                        <span>
+                          {isRtl
+                            ? `خصم${submittedOrderInfo.discountCode ? ` (كود: ${submittedOrderInfo.discountCode})` : ''}`
+                            : `Discount${submittedOrderInfo.discountCode ? ` (${submittedOrderInfo.discountCode})` : ''}`}
+                        </span>
+                        <span className="tabular-nums">
+                          -{formatOrderAmount(submittedOrderInfo.discountAmount)} {labels.currency}
+                        </span>
+                      </div>
+                    )}
+                    {submittedOrderInfo.orderType === 'delivery' && (
+                      <div className="flex items-center justify-between text-slate-600 font-bold">
+                        <span>{labels.deliveryFee}</span>
+                        <span className="tabular-nums">
+                          {formatOrderAmount(submittedOrderInfo.deliveryFee)} {labels.currency}
+                        </span>
+                      </div>
+                    )}
+                    <div className="pt-1 border-t border-slate-200 flex items-center justify-between text-sm font-extrabold text-slate-900">
+                      <span>{isRtl ? 'الإجمالي الكلي' : 'Total'}</span>
+                      <span className="tabular-nums text-emerald-700">
+                        {formatOrderAmount(submittedOrderInfo.total)} {labels.currency}
+                      </span>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="space-y-2.5 pt-1">
@@ -3222,105 +3262,48 @@ function ActiveCustomerMenuView({
                   setSubmittingOrder(true);
                   try {
                     const waDigits = formatWhatsAppNumber(effectiveWaNum);
-                    const typeLine =
-                      orderType === 'pickup' ? 'استلام من المطعم' : 'توصيل دليفري';
-                    const payLine =
-                      paymentMethod === 'vodafone_cash'
-                        ? 'فودافون كاش'
-                        : paymentMethod === 'instapay'
-                        ? 'إنستاباي'
-                        : 'كاش عند الاستلام';
-
-                    const itemsLines = cart
-                      .map((it, idx) => {
-                        const title = isRtl
-                          ? it.nameAr || it.nameEn
-                          : it.nameEn || it.nameAr;
-                        const sizePart = it.sizeName ? ` - ${it.sizeName}` : '';
-                        const notePart = it.notes ? ` (${it.notes})` : '';
-                        return `${idx + 1}. ${title}${sizePart} × ${it.quantity}${notePart} = ${
-                          it.price * it.quantity
-                        } جنيه`;
-                      })
-                      .join('\n');
-
                     const previewCustomerMapUrl =
                       customerLatitude !== null && customerLongitude !== null
                         ? `https://www.google.com/maps?q=${customerLatitude},${customerLongitude}`
                         : '';
 
-                    const buildWhatsAppMessage = (
-                      orderIdValue: string | null,
-                      subtotalValue: number,
-                      discountCodeValue: string | null,
-                      discountAmountValue: number,
-                      feeValue: number,
-                      totalValue: number,
-                      branchLabel: string,
-                      zoneLabel: string,
-                      customerMapLink: string
-                    ) => {
-                      const parts = [
-                        ...(orderIdValue
-                          ? [`🔢 *رقم الطلب:* #${orderIdValue.slice(0, 12)}`]
-                          : []),
-                        `🍽️ *طلب جديد من منيو ${restaurantName}*`,
-                        `━━━━━━━━━━━━━━`,
-                        `👤 *الاسم:* ${cleanName}`,
-                        `📱 *الموبايل:* ${primaryCheck.ok ? primaryCheck.value : customerPhone}`,
-                        ...(secondaryCheck.ok && secondaryCheck.value
-                          ? [`📞 *هاتف إضافي:* ${secondaryCheck.value}`]
-                          : []),
-                        ...(waCheck.ok && waCheck.value
-                          ? [`💬 *واتساب:* ${waCheck.value}`]
-                          : []),
-                        ...(landlineCheck.ok && landlineCheck.value
-                          ? [`☎️ *أرضي:* ${landlineCheck.value}`]
-                          : []),
-                        `🚚 *نوع الطلب:* ${typeLine}`,
-                        ...(branchLabel ? [`🏪 *الفرع:* ${branchLabel}`] : []),
-                        ...(zoneLabel ? [`🗺️ *منطقة التوصيل:* ${zoneLabel}`] : []),
-                        ...(orderType === 'delivery'
-                          ? [`📍 *العنوان:* ${cleanAddress}`]
-                          : []),
-                        ...(customerMapLink
-                          ? [`📌 *موقع العميل:* ${customerMapLink}`]
-                          : []),
-                        `💳 *طريقة الدفع:* ${payLine}`,
-                        `━━━━━━━━━━━━━━`,
-                        `🛒 *الأصناف:*`,
-                        itemsLines,
-                        `━━━━━━━━━━━━━━`,
-                        `💵 *مجموع الأصناف:* ${subtotalValue} جنيه`,
-                        ...(discountAmountValue > 0
-                          ? [
-                              `🏷️ *خصم${discountCodeValue ? ` (${discountCodeValue})` : ''}:* -${discountAmountValue} جنيه`,
-                            ]
-                          : []),
-                        ...(orderType === 'delivery'
-                          ? [`🛵 *التوصيل:* ${feeValue} جنيه`]
-                          : []),
-                        `✅ *الإجمالي الكلي:* ${totalValue} جنيه`,
-                        ...(orderNotes.trim()
-                          ? [`📝 *ملاحظات:* ${orderNotes.trim()}`]
-                          : []),
-                      ];
-                      return parts.join('\n');
-                    };
-
                     const branchTitle = selectedBranch?.name || '';
                     const zoneTitle = selectedZone?.name || '';
-                    const draftMsg = buildWhatsAppMessage(
-                      null,
-                      cartSummary.subtotal,
-                      appliedDiscount?.code || null,
-                      cartSummary.discountAmount,
-                      cartSummary.deliveryFee,
-                      cartSummary.total,
-                      branchTitle,
-                      zoneTitle,
-                      previewCustomerMapUrl
-                    );
+                    const draftMsg = buildOrderWhatsAppMessage({
+                      orderId: null,
+                      restaurantName,
+                      customerName: cleanName,
+                      customerPhone: primaryCheck.ok ? primaryCheck.value : customerPhone,
+                      secondaryPhone:
+                        secondaryCheck.ok && secondaryCheck.value
+                          ? secondaryCheck.value
+                          : '',
+                      whatsappNumber:
+                        waCheck.ok && waCheck.value ? waCheck.value : '',
+                      landline:
+                        landlineCheck.ok && landlineCheck.value
+                          ? landlineCheck.value
+                          : '',
+                      orderType,
+                      branchName: branchTitle,
+                      deliveryZoneName: zoneTitle,
+                      customerAddress: cleanAddress,
+                      customerMapsUrl: previewCustomerMapUrl,
+                      paymentMethod,
+                      items: cart.map((it) => ({
+                        nameAr: it.nameAr,
+                        nameEn: it.nameEn,
+                        sizeName: it.sizeName,
+                        quantity: it.quantity,
+                        notes: it.notes,
+                      })),
+                      subtotal: cartSummary.subtotal,
+                      discountCode: appliedDiscount?.code || null,
+                      discountAmount: cartSummary.discountAmount,
+                      deliveryFee: cartSummary.deliveryFee,
+                      orderNotes: orderNotes.trim(),
+                      lang: isRtl ? 'ar' : 'en',
+                    });
                     const draftWaUrl = waDigits
                       ? `https://wa.me/${waDigits}?text=${encodeURIComponent(
                           draftMsg
@@ -3384,34 +3367,63 @@ function ActiveCustomerMenuView({
 
                     const finalOrderId =
                       savedRes.order?.id || `ORD-${Date.now().toString(36).toUpperCase()}`;
-                    const authoritativeSubtotal =
-                      savedRes.order?.subtotal ?? cartSummary.subtotal;
+                    const authoritativeTotals = computeOrderTotals({
+                      subtotal: savedRes.order?.subtotal ?? cartSummary.subtotal,
+                      discountAmount:
+                        savedRes.order?.discountAmount ?? cartSummary.discountAmount,
+                      deliveryFee:
+                        savedRes.order?.deliveryFee ?? cartSummary.deliveryFee,
+                      orderType,
+                    });
                     const authoritativeDiscountCode =
                       savedRes.order?.discountCode ?? appliedDiscount?.code ?? null;
-                    const authoritativeDiscountAmount =
-                      savedRes.order?.discountAmount ?? cartSummary.discountAmount;
-                    const authoritativeFee =
-                      savedRes.order?.deliveryFee ?? cartSummary.deliveryFee;
-                    const authoritativeTotal =
-                      savedRes.order?.total ?? cartSummary.total;
                     const authoritativeBranch =
                       savedRes.order?.branchName || branchTitle;
                     const authoritativeZone =
                       savedRes.order?.deliveryZoneName || zoneTitle;
                     const authoritativeCustomerMapUrl =
                       savedRes.order?.customerMapsUrl || previewCustomerMapUrl;
+                    const authoritativeItems =
+                      Array.isArray(savedRes.order?.items) && savedRes.order.items.length > 0
+                        ? savedRes.order.items
+                        : cart.map((it) => ({
+                            nameAr: it.nameAr,
+                            nameEn: it.nameEn,
+                            sizeName: it.sizeName,
+                            quantity: it.quantity,
+                            notes: it.notes,
+                          }));
 
-                    const finalWaMsg = buildWhatsAppMessage(
-                      finalOrderId,
-                      authoritativeSubtotal,
-                      authoritativeDiscountCode,
-                      authoritativeDiscountAmount,
-                      authoritativeFee,
-                      authoritativeTotal,
-                      authoritativeBranch,
-                      authoritativeZone,
-                      authoritativeCustomerMapUrl
-                    );
+                    const finalWaMsg = buildOrderWhatsAppMessage({
+                      orderId: finalOrderId,
+                      restaurantName,
+                      customerName: cleanName,
+                      customerPhone: primaryCheck.ok ? primaryCheck.value : customerPhone,
+                      secondaryPhone:
+                        secondaryCheck.ok && secondaryCheck.value
+                          ? secondaryCheck.value
+                          : '',
+                      whatsappNumber:
+                        waCheck.ok && waCheck.value ? waCheck.value : '',
+                      landline:
+                        landlineCheck.ok && landlineCheck.value
+                          ? landlineCheck.value
+                          : '',
+                      orderType,
+                      branchName: authoritativeBranch,
+                      deliveryZoneName: authoritativeZone,
+                      customerAddress: cleanAddress,
+                      customerMapsUrl: authoritativeCustomerMapUrl,
+                      paymentMethod,
+                      items: authoritativeItems,
+                      subtotal: authoritativeTotals.subtotal,
+                      discountCode: authoritativeDiscountCode,
+                      discountAmount: authoritativeTotals.discountAmount,
+                      deliveryFee: authoritativeTotals.deliveryFee,
+                      total: authoritativeTotals.total,
+                      orderNotes: orderNotes.trim(),
+                      lang: isRtl ? 'ar' : 'en',
+                    });
                     const finalWaUrl = waDigits
                       ? `https://wa.me/${waDigits}?text=${encodeURIComponent(
                           finalWaMsg
@@ -3433,7 +3445,12 @@ function ActiveCustomerMenuView({
                     setSubmittedOrderInfo({
                       orderId: finalOrderId,
                       whatsappUrl: finalWaUrl,
-                      total: authoritativeTotal,
+                      orderType,
+                      subtotal: authoritativeTotals.subtotal,
+                      discountCode: authoritativeDiscountCode,
+                      discountAmount: authoritativeTotals.discountAmount,
+                      deliveryFee: authoritativeTotals.deliveryFee,
+                      total: authoritativeTotals.total,
                     });
 
                     if (finalWaUrl && finalWaUrl !== '#') {
@@ -4160,18 +4177,18 @@ function ActiveCustomerMenuView({
                   <div className="flex items-center justify-between text-slate-600 font-bold">
                     <span>{isRtl ? 'مجموع الأصناف' : 'Items Subtotal'}</span>
                     <span className="tabular-nums">
-                      {cartSummary.subtotal} {labels.currency}
+                      {formatOrderAmount(cartSummary.subtotal)} {labels.currency}
                     </span>
                   </div>
                   {appliedDiscount && cartSummary.discountAmount > 0 && (
                     <div className="flex items-center justify-between text-emerald-700 font-extrabold">
                       <span>
                         {isRtl
-                          ? `الخصم (${appliedDiscount.code})`
+                          ? `خصم (كود: ${appliedDiscount.code})`
                           : `Discount (${appliedDiscount.code})`}
                       </span>
                       <span className="tabular-nums">
-                        -{cartSummary.discountAmount} {labels.currency}
+                        -{formatOrderAmount(cartSummary.discountAmount)} {labels.currency}
                       </span>
                     </div>
                   )}
@@ -4180,7 +4197,7 @@ function ActiveCustomerMenuView({
                       <span>{labels.deliveryFee}</span>
                       <span className="tabular-nums">
                         {selectedZone
-                          ? `${cartSummary.deliveryFee} ${labels.currency}`
+                          ? `${formatOrderAmount(cartSummary.deliveryFee)} ${labels.currency}`
                           : isRtl
                           ? 'يُحدد باختيار المنطقة'
                           : 'Select zone'}
@@ -4188,9 +4205,9 @@ function ActiveCustomerMenuView({
                     </div>
                   )}
                   <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between text-sm font-extrabold text-slate-900">
-                    <span>{isRtl ? 'الإجمالي النهائي' : 'Final Total'}</span>
+                    <span>{isRtl ? 'الإجمالي الكلي' : 'Final Total'}</span>
                     <span className="tabular-nums text-emerald-700">
-                      {cartSummary.total} {labels.currency}
+                      {formatOrderAmount(cartSummary.total)} {labels.currency}
                     </span>
                   </div>
                 </div>

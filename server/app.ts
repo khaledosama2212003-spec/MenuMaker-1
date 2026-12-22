@@ -66,9 +66,12 @@ import {
   type R2Bucket,
 } from './r2.js';
 import {
+  buildOrderWhatsAppMessage,
+  computeOrderTotals,
   evaluateDiscountCode,
   extractCoordsFromGoogleMapsUrl,
   normalizeDiscountCode,
+  roundOrderAmount,
   validateDiscountCodePayload,
   validateEgyptCustomerCoordinates,
   validateEgyptianLandline,
@@ -1221,10 +1224,10 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
       }
       const items = pricingRes.items;
 
-      const subtotal = Math.round(
-        items.reduce((sum, it) => sum + it.lineTotal, 0) * 100
-      ) / 100;
-      const deliveryFee = resolvedDelivery.deliveryFee;
+      const subtotal = roundOrderAmount(
+        items.reduce((sum, it) => sum + it.lineTotal, 0)
+      );
+      const rawDeliveryFee = resolvedDelivery.deliveryFee;
 
       // Never trust browser discount amounts: re-evaluate strictly on server from discount_codes table
       let resolvedDiscountCodeId = '';
@@ -1253,46 +1256,76 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
         resolvedDiscountAmount = dcCheck.discountAmount;
       }
 
-      const total = Math.max(
-        0,
-        Math.round((subtotal - resolvedDiscountAmount + deliveryFee) * 100) / 100
-      );
+      const totals = computeOrderTotals({
+        subtotal,
+        discountAmount: resolvedDiscountAmount,
+        deliveryFee: rawDeliveryFee,
+        orderType,
+      });
       const now = new Date().toISOString();
+      const orderId = `ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const orderNumber = `ORD-${Date.now().toString().slice(-6)}`;
-      const safeWaUrl =
-        whatsappUrl.startsWith('https://wa.me/') ||
-        whatsappUrl.startsWith('https://api.whatsapp.com/')
-          ? whatsappUrl
-          : '';
+      const waTargetMatch = whatsappUrl.match(/^https:\/\/wa\.me\/(\d+)/i);
+      const safeRestName = restaurantName || 'Restaurant';
+      const safeCustName = customerName.slice(0, 120);
+      const safeAddress = customerAddress.slice(0, 300);
+      const safeNotes = notes.slice(0, 400);
+      let safeWaUrl = '';
+      if (waTargetMatch?.[1]) {
+        const authoritativeMsg = buildOrderWhatsAppMessage({
+          orderId,
+          restaurantName: safeRestName,
+          customerName: safeCustName,
+          customerPhone: primaryPhoneCheck.value,
+          secondaryPhone: secondaryPhoneCheck.value,
+          whatsappNumber: whatsappCheck.value,
+          landline: landlineCheck.value,
+          orderType,
+          branchName: resolvedDelivery.branchName,
+          deliveryZoneName: resolvedDelivery.deliveryZoneName,
+          customerAddress: safeAddress,
+          customerMapsUrl: coordsCheck.mapsUrl,
+          paymentMethod,
+          items,
+          subtotal: totals.subtotal,
+          discountCode: resolvedDiscountCode,
+          discountAmount: totals.discountAmount,
+          deliveryFee: totals.deliveryFee,
+          total: totals.total,
+          orderNotes: safeNotes,
+          lang: 'ar',
+        });
+        safeWaUrl = `https://wa.me/${waTargetMatch[1]}?text=${encodeURIComponent(authoritativeMsg)}`;
+      }
 
       const order = await dbCreateOrder({
-        id: `ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: orderId,
         orderNumber,
         menuId: menuId || shortCode || 'menu',
         shortCode: shortCode || menuId || 'menu',
-        restaurantName: restaurantName || 'Restaurant',
+        restaurantName: safeRestName,
         branchId: resolvedDelivery.branchId,
         branchName: resolvedDelivery.branchName,
         deliveryZoneId: resolvedDelivery.deliveryZoneId,
         deliveryZoneName: resolvedDelivery.deliveryZoneName,
         discountCodeId: resolvedDiscountCodeId,
         discountCode: resolvedDiscountCode,
-        discountAmount: resolvedDiscountAmount,
-        customerName: customerName.slice(0, 120),
+        discountAmount: totals.discountAmount,
+        customerName: safeCustName,
         customerPhone: primaryPhoneCheck.value,
         secondaryPhone: secondaryPhoneCheck.value,
         whatsappNumber: whatsappCheck.value,
         landline: landlineCheck.value,
-        customerAddress: customerAddress.slice(0, 300),
+        customerAddress: safeAddress,
         customerLatitude: coordsCheck.latitude,
         customerLongitude: coordsCheck.longitude,
         customerMapsUrl: coordsCheck.mapsUrl,
         orderType,
         paymentMethod,
-        notes: notes.slice(0, 400),
-        subtotal,
-        deliveryFee,
-        total,
+        notes: safeNotes,
+        subtotal: totals.subtotal,
+        deliveryFee: totals.deliveryFee,
+        total: totals.total,
         status: 'new',
         items,
         whatsappUrl: safeWaUrl,

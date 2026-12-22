@@ -503,3 +503,158 @@ export function validateProductSizesPayload(
 
   return { ok: true, sizes: normalizedSizes };
 }
+
+// ── Order Totals & WhatsApp Formatting Helpers ────────────────────────────
+
+export function roundOrderAmount(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round(num * 100) / 100;
+}
+
+/**
+ * Formats an order money amount:
+ * - Integers without decimals (260 -> "260", not "260.0")
+ * - Fractional numbers with exactly 2 decimal places (100.5 -> "100.50")
+ */
+export function formatOrderAmount(value: unknown): string {
+  const rounded = roundOrderAmount(value);
+  if (Object.is(rounded, -0)) return '0';
+  if (Number.isInteger(rounded)) return String(rounded);
+  return rounded.toFixed(2);
+}
+
+export function computeOrderTotals(params: {
+  subtotal: unknown;
+  discountAmount?: unknown;
+  deliveryFee?: unknown;
+  orderType: 'delivery' | 'pickup';
+}): {
+  subtotal: number;
+  discountAmount: number;
+  deliveryFee: number;
+  total: number;
+} {
+  const subtotal = Math.max(0, roundOrderAmount(params.subtotal));
+  const discountAmount = Math.min(
+    subtotal,
+    Math.max(0, roundOrderAmount(params.discountAmount ?? 0))
+  );
+  const deliveryFee =
+    params.orderType === 'delivery'
+      ? Math.max(0, roundOrderAmount(params.deliveryFee ?? 0))
+      : 0;
+  const total = Math.max(
+    0,
+    roundOrderAmount(subtotal - discountAmount + deliveryFee)
+  );
+  return { subtotal, discountAmount, deliveryFee, total };
+}
+
+export interface OrderWhatsAppItem {
+  nameAr?: string;
+  nameEn?: string;
+  sizeName?: string;
+  quantity: number;
+  notes?: string;
+}
+
+export interface OrderWhatsAppMessageInput {
+  orderId?: string | null;
+  restaurantName: string;
+  customerName: string;
+  customerPhone: string;
+  secondaryPhone?: string;
+  whatsappNumber?: string;
+  landline?: string;
+  orderType: 'delivery' | 'pickup';
+  branchName?: string;
+  deliveryZoneName?: string;
+  customerAddress?: string;
+  customerMapsUrl?: string;
+  paymentMethod: 'cash' | 'vodafone_cash' | 'instapay';
+  items: OrderWhatsAppItem[];
+  subtotal: number;
+  discountCode?: string | null;
+  discountAmount?: number;
+  deliveryFee: number;
+  total?: number;
+  orderNotes?: string;
+  lang?: 'ar' | 'en';
+}
+
+export function buildOrderWhatsAppMessage(
+  input: OrderWhatsAppMessageInput
+): string {
+  const lang = input.lang === 'en' ? 'en' : 'ar';
+  const typeLine =
+    input.orderType === 'pickup' ? 'استلام من المطعم' : 'توصيل دليفري';
+  const payLine =
+    input.paymentMethod === 'vodafone_cash'
+      ? 'فودافون كاش'
+      : input.paymentMethod === 'instapay'
+      ? 'إنستاباي'
+      : 'كاش عند الاستلام';
+
+  const totals = computeOrderTotals({
+    subtotal: input.subtotal,
+    discountAmount: input.discountAmount,
+    deliveryFee: input.deliveryFee,
+    orderType: input.orderType,
+  });
+
+  const itemsLines = (input.items || [])
+    .map((it, idx) => {
+      const title =
+        lang === 'ar'
+          ? it.nameAr || it.nameEn || ''
+          : it.nameEn || it.nameAr || '';
+      const sizePart = it.sizeName ? ` - ${it.sizeName}` : '';
+      const qty = Math.max(1, Math.round(Number(it.quantity || 1)));
+      const headLine = `${idx + 1}. ${title}${sizePart} × ${qty}`;
+      const note = String(it.notes || '').trim();
+      return note ? `${headLine}\n   ${note}` : headLine;
+    })
+    .join('\n');
+
+  const cleanOrderId = String(input.orderId || '').trim();
+  const cleanDiscountCode = String(input.discountCode || '').trim();
+  const cleanOrderNotes = String(input.orderNotes || '').trim();
+
+  const parts = [
+    ...(cleanOrderId ? [`🔢 *رقم الطلب:* #${cleanOrderId.slice(0, 12)}`] : []),
+    `🍽️ *طلب جديد من منيو ${input.restaurantName}*`,
+    `━━━━━━━━━━━━━━`,
+    `👤 *الاسم:* ${input.customerName}`,
+    `📱 *الموبايل:* ${input.customerPhone}`,
+    ...(input.secondaryPhone ? [`📞 *هاتف إضافي:* ${input.secondaryPhone}`] : []),
+    ...(input.whatsappNumber ? [`💬 *واتساب:* ${input.whatsappNumber}`] : []),
+    ...(input.landline ? [`☎️ *أرضي:* ${input.landline}`] : []),
+    `🚚 *نوع الطلب:* ${typeLine}`,
+    ...(input.branchName ? [`🏪 *الفرع:* ${input.branchName}`] : []),
+    ...(input.deliveryZoneName ? [`🗺️ *منطقة التوصيل:* ${input.deliveryZoneName}`] : []),
+    ...(input.orderType === 'delivery' && input.customerAddress
+      ? [`📍 *العنوان:* ${input.customerAddress}`]
+      : []),
+    ...(input.customerMapsUrl ? [`📌 *موقع العميل:* ${input.customerMapsUrl}`] : []),
+    `💳 *طريقة الدفع:* ${payLine}`,
+    `━━━━━━━━━━━━━━`,
+    `🛒 *الأصناف:*`,
+    itemsLines,
+    `━━━━━━━━━━━━━━`,
+    `💵 *مجموع الأصناف:* ${formatOrderAmount(totals.subtotal)} جنيه`,
+    ...(totals.discountAmount > 0
+      ? [
+          `🎟️ *خصم${cleanDiscountCode ? ` (كود: ${cleanDiscountCode})` : ''}:* -${formatOrderAmount(totals.discountAmount)} جنيه`,
+        ]
+      : []),
+    ...(input.orderType === 'delivery'
+      ? [`🛵 *التوصيل:* ${formatOrderAmount(totals.deliveryFee)} جنيه`]
+      : []),
+    `✅ *الإجمالي الكلي:* ${formatOrderAmount(totals.total)} جنيه`,
+    ...(cleanOrderNotes ? [`📝 *ملاحظات:* ${cleanOrderNotes}`] : []),
+  ];
+
+  return parts.join('\n');
+}
+

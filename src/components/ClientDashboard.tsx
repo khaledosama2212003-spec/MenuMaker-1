@@ -68,6 +68,7 @@ import {
   buildEgyptWhatsAppUrlFromMobile,
   buildSocialWhatsAppUrl,
   buildTelHref,
+  formatOrderAmount,
 } from '../utils/phone';
 import { LanguageSwitch } from './LanguageSwitch';
 import { CustomerMenuView } from './CustomerMenuView';
@@ -2044,28 +2045,32 @@ export function ClientDashboard({
                             <p>
                               {isRtl ? 'مجموع الأصناف:' : 'Items Subtotal:'}{' '}
                               <span className="font-bold text-slate-800">
-                                {order.subtotal} {isRtl ? 'ج' : 'EGP'}
+                                {formatOrderAmount(order.subtotal)} {isRtl ? 'جنيه' : 'EGP'}
                               </span>
                             </p>
-                            {(order.discountCode || (order.discountAmount ?? 0) > 0) && (
+                            {(order.discountAmount ?? 0) > 0 && (
                               <p className="text-emerald-700 font-bold">
                                 {isRtl ? 'خصم' : 'Discount'}
-                                {order.discountCode ? ` (${order.discountCode})` : ''}: -
-                                {order.discountAmount ?? 0} {isRtl ? 'ج' : 'EGP'}
+                                {order.discountCode
+                                  ? isRtl
+                                    ? ` (كود: ${order.discountCode})`
+                                    : ` (${order.discountCode})`
+                                  : ''}
+                                : -{formatOrderAmount(order.discountAmount ?? 0)} {isRtl ? 'جنيه' : 'EGP'}
                               </p>
                             )}
-                            {(order.deliveryFee > 0 || order.orderType === 'delivery') && (
+                            {order.orderType === 'delivery' && (
                               <p>
                                 {isRtl ? 'التوصيل:' : 'Delivery:'}{' '}
                                 <span className="font-bold text-slate-800">
-                                  {order.deliveryFee} {isRtl ? 'ج' : 'EGP'}
+                                  {formatOrderAmount(order.deliveryFee)} {isRtl ? 'جنيه' : 'EGP'}
                                 </span>
                               </p>
                             )}
                           </div>
                           <p className="text-base sm:text-lg font-extrabold text-emerald-700 tabular-nums pt-0.5">
-                            {isRtl ? 'الإجمالي النهائي:' : 'Final Total:'} {order.total}{' '}
-                            {isRtl ? 'جنيه' : 'EGP'}
+                            {isRtl ? 'الإجمالي الكلي:' : 'Total:'}{' '}
+                            {formatOrderAmount(order.total)} {isRtl ? 'جنيه' : 'EGP'}
                           </p>
                         </div>
                       </div>
@@ -2093,7 +2098,7 @@ export function ClientDashboard({
                                 )}
                               </div>
                               <span className="font-bold text-slate-700 tabular-nums shrink-0">
-                                = {it.lineTotal} {isRtl ? 'جنيه' : 'EGP'}
+                                = {formatOrderAmount(it.lineTotal)} {isRtl ? 'جنيه' : 'EGP'}
                               </span>
                             </div>
                           );
@@ -2225,7 +2230,7 @@ export function ClientDashboard({
                     {it.notes ? ` (${it.notes})` : ''}
                   </span>
                   <span className="font-bold tabular-nums">
-                    {it.lineTotal} {isRtl ? 'ج' : 'EGP'}
+                    {formatOrderAmount(it.lineTotal)} {isRtl ? 'جنيه' : 'EGP'}
                   </span>
                 </div>
               ))}
@@ -2235,34 +2240,38 @@ export function ClientDashboard({
               <div className="flex items-center justify-between font-bold text-slate-600">
                 <span>{isRtl ? 'مجموع الأصناف' : 'Items Subtotal'}</span>
                 <span className="tabular-nums">
-                  {printingOrder.subtotal} {isRtl ? 'جنيه' : 'EGP'}
+                  {formatOrderAmount(printingOrder.subtotal)} {isRtl ? 'جنيه' : 'EGP'}
                 </span>
               </div>
-              {(printingOrder.discountCode || (printingOrder.discountAmount ?? 0) > 0) && (
+              {(printingOrder.discountAmount ?? 0) > 0 && (
                 <div className="flex items-center justify-between font-bold text-emerald-700">
                   <span>
-                    {isRtl ? 'كود الخصم' : 'Discount'}
-                    {printingOrder.discountCode ? ` (${printingOrder.discountCode})` : ''}
+                    {isRtl ? 'خصم' : 'Discount'}
+                    {printingOrder.discountCode
+                      ? isRtl
+                        ? ` (كود: ${printingOrder.discountCode})`
+                        : ` (${printingOrder.discountCode})`
+                      : ''}
                   </span>
                   <span className="tabular-nums">
-                    -{printingOrder.discountAmount ?? 0} {isRtl ? 'جنيه' : 'EGP'}
+                    -{formatOrderAmount(printingOrder.discountAmount ?? 0)} {isRtl ? 'جنيه' : 'EGP'}
                   </span>
                 </div>
               )}
-              {printingOrder.deliveryFee > 0 && (
+              {printingOrder.orderType === 'delivery' && (
                 <div className="flex items-center justify-between font-bold text-slate-600">
-                  <span>{isRtl ? 'سعر التوصيل' : 'Delivery Fee'}</span>
+                  <span>{isRtl ? 'التوصيل' : 'Delivery Fee'}</span>
                   <span className="tabular-nums">
-                    {printingOrder.deliveryFee} {isRtl ? 'جنيه' : 'EGP'}
+                    {formatOrderAmount(printingOrder.deliveryFee)} {isRtl ? 'جنيه' : 'EGP'}
                   </span>
                 </div>
               )}
             </div>
 
             <div className="flex items-center justify-between text-sm font-extrabold text-slate-900 border-t border-slate-200 pt-2">
-              <span>{isRtl ? 'الإجمالي النهائي' : 'Final Total'}</span>
+              <span>{isRtl ? 'الإجمالي الكلي' : 'Final Total'}</span>
               <span className="tabular-nums">
-                {printingOrder.total} {isRtl ? 'جنيه' : 'EGP'}
+                {formatOrderAmount(printingOrder.total)} {isRtl ? 'جنيه' : 'EGP'}
               </span>
             </div>
 
