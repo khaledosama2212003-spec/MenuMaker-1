@@ -6,7 +6,7 @@ pages_build_output_dir = "dist"
 [[d1_databases]]
 binding = "DB"
 database_name = "nimr_db"
-database_id = "00000080-00000004-00005149-ff189ca4261d43ace04bcf53922aa4b2"
+database_id = "1d07bf43-a9ce-4cc6-9741-bd1349033c5f"
 
 [[r2_buckets]]
 binding = "IMAGES"
