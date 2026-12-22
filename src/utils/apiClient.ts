@@ -586,7 +586,12 @@ export async function apiSubmitOrder(payload: {
   deliveryZoneId?: string;
   customerName: string;
   customerPhone: string;
+  secondaryPhone?: string;
+  whatsappNumber?: string;
+  landline?: string;
   customerAddress: string;
+  customerLatitude?: number | null;
+  customerLongitude?: number | null;
   orderType: OrderType;
   paymentMethod: OrderPaymentMethod;
   notes: string;
@@ -656,6 +661,7 @@ export async function apiSaveBranch(
     name: string;
     address: string;
     phone: string;
+    googleMapsUrl?: string;
     latitude: number | null;
     longitude: number | null;
     isActive: boolean;

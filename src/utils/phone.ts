@@ -1,4 +1,15 @@
 import { Language } from '../types/menu';
+export {
+  buildEgyptWhatsAppUrlFromMobile,
+  extractCoordsFromGoogleMapsUrl,
+  sanitizeEgyptianLandlineInput,
+  sanitizeEgyptianMobileInput,
+  toEnglishDigits,
+  validateEgyptCustomerCoordinates,
+  validateEgyptianLandline,
+  validateEgyptianMobile,
+  validateGoogleMapsUrl,
+} from '../../server/validation';
 
 export function normalizeEgyptianDigits(phone: string): string {
   return phone.replace(/[^\d+]/g, '');

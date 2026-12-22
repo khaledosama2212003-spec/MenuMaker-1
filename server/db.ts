@@ -495,7 +495,13 @@ export interface ServerOrderRecord {
   deliveryZoneName?: string;
   customerName: string;
   customerPhone: string;
+  secondaryPhone?: string;
+  whatsappNumber?: string;
+  landline?: string;
   customerAddress: string;
+  customerLatitude?: number | null;
+  customerLongitude?: number | null;
+  customerMapsUrl?: string;
   orderType: 'delivery' | 'pickup';
   paymentMethod: 'cash' | 'vodafone_cash' | 'instapay';
   notes: string;

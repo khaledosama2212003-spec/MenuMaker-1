@@ -8,6 +8,7 @@ import {
   Clock,
   Copy,
   Download,
+  ExternalLink,
   Facebook,
   Globe,
   Instagram,
@@ -58,6 +59,10 @@ import {
   formatWhatsAppNumber,
   isRestaurantOpenNow,
   normalizeExternalUrl,
+  sanitizeEgyptianLandlineInput,
+  sanitizeEgyptianMobileInput,
+  validateEgyptianLandline,
+  validateEgyptianMobile,
 } from '../utils/phone';
 import { generateQrWithLogoDataUrl } from '../utils/qrHelper';
 import {
@@ -411,7 +416,19 @@ function ActiveCustomerMenuView({
   const [orderType, setOrderType] = useState<OrderType>('delivery');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
+  const [secondaryPhone, setSecondaryPhone] = useState('');
+  const [whatsappNumber, setWhatsappNumber] = useState('');
+  const [whatsappSameAsPrimary, setWhatsappSameAsPrimary] = useState(false);
+  const [landline, setLandline] = useState('');
   const [customerAddress, setCustomerAddress] = useState('');
+  const [customerLatitude, setCustomerLatitude] = useState<number | null>(null);
+  const [customerLongitude, setCustomerLongitude] = useState<number | null>(null);
+  const [phoneErrors, setPhoneErrors] = useState<{
+    customerPhone?: string;
+    secondaryPhone?: string;
+    whatsappNumber?: string;
+    landline?: string;
+  }>({});
   const [paymentMethod, setPaymentMethod] = useState<OrderPaymentMethod>('cash');
   const [orderNotes, setOrderNotes] = useState('');
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
@@ -563,8 +580,17 @@ function ActiveCustomerMenuView({
     [branchActiveZones, selectedZoneId]
   );
 
-  const handleLocateNearestBranch = () => {
+  const handleCaptureCustomerLocation = () => {
     setGeoStatusMsg(null);
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGeoStatusMsg(
+        isRtl
+          ? 'المتصفح لا يدعم تحديد الموقع تلقائياً، يمكنك إكمال الطلب بكتابة العنوان يدوياً.'
+          : 'Geolocation is not supported by your browser; you can complete your order by typing your address.'
+      );
+      return;
+    }
+
     const branchesWithCoords = deliveryBranches.filter(
       (b) =>
         typeof b.latitude === 'number' &&
@@ -572,59 +598,48 @@ function ActiveCustomerMenuView({
         typeof b.longitude === 'number' &&
         Number.isFinite(b.longitude)
     );
-    if (branchesWithCoords.length === 0) {
-      setGeoStatusMsg(
-        isRtl
-          ? 'لم يتم تحديد إحداثيات الفروع حالياً، يمكنك اختيار الفرع يدوياً'
-          : 'Branch coordinates are not configured yet; please select manually'
-      );
-      return;
-    }
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setGeoStatusMsg(
-        isRtl
-          ? 'المتصفح لا يدعم تحديد الموقع، يمكنك اختيار الفرع يدوياً'
-          : 'Geolocation is not supported; please select a branch manually'
-      );
-      return;
-    }
 
     setGeoLoading(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        const userLat = pos.coords.latitude;
-        const userLng = pos.coords.longitude;
-        let closest: BranchRecord | null = null;
-        let minKm = Infinity;
-        for (const b of branchesWithCoords) {
-          const dist = haversineDistanceKm(
-            userLat,
-            userLng,
-            b.latitude as number,
-            b.longitude as number
-          );
-          if (dist < minKm) {
-            minKm = dist;
-            closest = b;
+        const userLat = Math.round(pos.coords.latitude * 1_000_000) / 1_000_000;
+        const userLng = Math.round(pos.coords.longitude * 1_000_000) / 1_000_000;
+        setCustomerLatitude(userLat);
+        setCustomerLongitude(userLng);
+        setCheckoutError(null);
+
+        if (branchesWithCoords.length > 0) {
+          let closest: BranchRecord | null = null;
+          let minKm = Infinity;
+          for (const b of branchesWithCoords) {
+            const dist = haversineDistanceKm(
+              userLat,
+              userLng,
+              b.latitude as number,
+              b.longitude as number
+            );
+            if (dist < minKm) {
+              minKm = dist;
+              closest = b;
+            }
           }
-        }
-        if (closest) {
-          if (closest.id !== selectedBranchId) {
-            setSelectedZoneId('');
+          if (closest) {
+            if (closest.id !== selectedBranchId) {
+              setSelectedZoneId('');
+            }
+            setSelectedBranchId(closest.id);
+            setNearestDistanceKm(minKm);
           }
-          setSelectedBranchId(closest.id);
-          setNearestDistanceKm(minKm);
-          setCheckoutError(null);
         }
         setGeoLoading(false);
       },
       () => {
         setGeoLoading(false);
-        setNearestDistanceKm(null);
+        // Optional geolocation: allow customer to proceed normally with typed address
         setGeoStatusMsg(
           isRtl
-            ? 'تعذر الوصول لموقعك أو تم رفض الإذن — يمكنك اختيار الفرع والمنطقة يدوياً'
-            : 'Location permission denied or unavailable — please choose branch manually'
+            ? 'يمكنك الاستمرار في الطلب بكتابة العنوان يدوياً.'
+            : 'Location was not shared — you can continue normally with your address.'
         );
       },
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
@@ -1781,7 +1796,7 @@ function ActiveCustomerMenuView({
         );
 
       case 'branches':
-        if (branches.length === 0) return null;
+        if (branches.length === 0 && deliveryBranches.length === 0) return null;
         return (
           <section key="branches" className="w-full max-w-4xl mx-auto px-4 sm:px-6 space-y-5">
             <div
@@ -1792,7 +1807,7 @@ function ActiveCustomerMenuView({
                 className="text-xl sm:text-2xl font-extrabold"
                 style={{ fontFamily: headingFont, color: theme.accentBg }}
               >
-                {branches.length === 1
+                {(branches.length || deliveryBranches.length) === 1
                   ? labels.ourLocationTitle
                   : labels.ourBranchesTitle}
               </h2>
@@ -2011,6 +2026,63 @@ function ActiveCustomerMenuView({
                     </div>
                   );
                 })}
+              </div>
+            )}
+
+            {/* Admin-Managed Active Branches with Direct Directions Link */}
+            {deliveryBranches.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {deliveryBranches.map((branch) => (
+                  <div
+                    key={branch.id}
+                    className="border p-4 space-y-2"
+                    style={cardContainerStyle}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <h4
+                        className="text-sm font-extrabold truncate"
+                        style={{ fontFamily: headingFont, color: theme.textPrimary }}
+                      >
+                        {branch.name}
+                      </h4>
+                      {branch.googleMapsUrl && (
+                        <a
+                          href={branch.googleMapsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-extrabold shrink-0"
+                          style={{
+                            backgroundColor: theme.buttonBg,
+                            color: theme.buttonText,
+                          }}
+                        >
+                          <Navigation className="w-3 h-3 shrink-0" />
+                          <span>{isRtl ? 'الاتجاهات' : 'Directions'}</span>
+                        </a>
+                      )}
+                    </div>
+                    {branch.address && (
+                      <p
+                        className="text-xs flex items-start gap-1.5"
+                        style={{ color: theme.textSecondary }}
+                      >
+                        <MapPin className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: theme.accentBg }} />
+                        <span>{branch.address}</span>
+                      </p>
+                    )}
+                    {branch.phone && (
+                      <a
+                        href={buildTelHref(branch.phone)}
+                        dir="ltr"
+                        className="inline-flex items-center gap-1.5 text-xs font-bold tabular-nums hover:underline"
+                        style={{ color: theme.textPrimary }}
+                      >
+                        <Phone className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                        <span>{branch.phone}</span>
+                      </a>
+                    )}
+                  </div>
+                ))}
               </div>
             )}
           </section>
@@ -2721,7 +2793,9 @@ function ActiveCustomerMenuView({
                 onSubmit={async (e) => {
                   e.preventDefault();
                   const cleanName = customerName.trim();
-                  const cleanPhone = customerPhone.trim();
+                  const effectiveWaVal = whatsappSameAsPrimary
+                    ? customerPhone
+                    : whatsappNumber;
                   const cleanAddress = customerAddress.trim();
 
                   if (!cleanName) {
@@ -2730,14 +2804,53 @@ function ActiveCustomerMenuView({
                     );
                     return;
                   }
-                  if (!cleanPhone) {
+
+                  const nextPhoneErrors: {
+                    customerPhone?: string;
+                    secondaryPhone?: string;
+                    whatsappNumber?: string;
+                    landline?: string;
+                  } = {};
+
+                  const primaryCheck = validateEgyptianMobile(customerPhone, {
+                    required: true,
+                    labelAr: 'رقم الموبايل الأساسي',
+                  });
+                  if (!primaryCheck.ok) nextPhoneErrors.customerPhone = primaryCheck.error;
+
+                  const secondaryCheck = validateEgyptianMobile(secondaryPhone, {
+                    required: false,
+                    labelAr: 'رقم الهاتف الإضافي',
+                  });
+                  if (!secondaryCheck.ok) nextPhoneErrors.secondaryPhone = secondaryCheck.error;
+
+                  const waCheck = validateEgyptianMobile(effectiveWaVal, {
+                    required: false,
+                    labelAr: 'رقم الواتساب',
+                  });
+                  if (!waCheck.ok) nextPhoneErrors.whatsappNumber = waCheck.error;
+
+                  const landlineCheck = validateEgyptianLandline(landline);
+                  if (!landlineCheck.ok) nextPhoneErrors.landline = landlineCheck.error;
+
+                  if (
+                    nextPhoneErrors.customerPhone ||
+                    nextPhoneErrors.secondaryPhone ||
+                    nextPhoneErrors.whatsappNumber ||
+                    nextPhoneErrors.landline
+                  ) {
+                    setPhoneErrors(nextPhoneErrors);
                     setCheckoutError(
-                      isRtl
-                        ? 'من فضلك اكتب رقم موبايلك'
-                        : 'Please enter your phone number'
+                      nextPhoneErrors.customerPhone ||
+                        nextPhoneErrors.secondaryPhone ||
+                        nextPhoneErrors.whatsappNumber ||
+                        nextPhoneErrors.landline ||
+                        null
                     );
                     return;
                   }
+                  setPhoneErrors({});
+
                   if (orderType === 'delivery') {
                     if (!selectedBranchId || !selectedBranch) {
                       setCheckoutError(
@@ -2790,12 +2903,18 @@ function ActiveCustomerMenuView({
                       })
                       .join('\n');
 
+                    const previewCustomerMapUrl =
+                      customerLatitude !== null && customerLongitude !== null
+                        ? `https://www.google.com/maps?q=${customerLatitude},${customerLongitude}`
+                        : '';
+
                     const buildWhatsAppMessage = (
                       orderIdValue: string | null,
                       feeValue: number,
                       totalValue: number,
                       branchLabel: string,
-                      zoneLabel: string
+                      zoneLabel: string,
+                      customerMapLink: string
                     ) => {
                       const parts = [
                         ...(orderIdValue
@@ -2804,12 +2923,24 @@ function ActiveCustomerMenuView({
                         `🍽️ *طلب جديد من منيو ${restaurantName}*`,
                         `━━━━━━━━━━━━━━`,
                         `👤 *الاسم:* ${cleanName}`,
-                        `📱 *الموبايل:* ${cleanPhone}`,
+                        `📱 *الموبايل:* ${primaryCheck.ok ? primaryCheck.value : customerPhone}`,
+                        ...(secondaryCheck.ok && secondaryCheck.value
+                          ? [`📞 *هاتف إضافي:* ${secondaryCheck.value}`]
+                          : []),
+                        ...(waCheck.ok && waCheck.value
+                          ? [`💬 *واتساب:* ${waCheck.value}`]
+                          : []),
+                        ...(landlineCheck.ok && landlineCheck.value
+                          ? [`☎️ *أرضي:* ${landlineCheck.value}`]
+                          : []),
                         `🚚 *نوع الطلب:* ${typeLine}`,
                         ...(branchLabel ? [`🏪 *الفرع:* ${branchLabel}`] : []),
                         ...(zoneLabel ? [`🗺️ *منطقة التوصيل:* ${zoneLabel}`] : []),
                         ...(orderType === 'delivery'
                           ? [`📍 *العنوان:* ${cleanAddress}`]
+                          : []),
+                        ...(customerMapLink
+                          ? [`📌 *موقع العميل:* ${customerMapLink}`]
                           : []),
                         `💳 *طريقة الدفع:* ${payLine}`,
                         `━━━━━━━━━━━━━━`,
@@ -2835,7 +2966,8 @@ function ActiveCustomerMenuView({
                       cartSummary.deliveryFee,
                       cartSummary.total,
                       branchTitle,
-                      zoneTitle
+                      zoneTitle,
+                      previewCustomerMapUrl
                     );
                     const draftWaUrl = waDigits
                       ? `https://wa.me/${waDigits}?text=${encodeURIComponent(
@@ -2851,8 +2983,20 @@ function ActiveCustomerMenuView({
                       deliveryZoneId:
                         orderType === 'delivery' ? selectedZoneId : undefined,
                       customerName: cleanName,
-                      customerPhone: cleanPhone,
+                      customerPhone: primaryCheck.ok ? primaryCheck.value : customerPhone,
+                      secondaryPhone:
+                        secondaryCheck.ok && secondaryCheck.value
+                          ? secondaryCheck.value
+                          : undefined,
+                      whatsappNumber:
+                        waCheck.ok && waCheck.value ? waCheck.value : undefined,
+                      landline:
+                        landlineCheck.ok && landlineCheck.value
+                          ? landlineCheck.value
+                          : undefined,
                       customerAddress: orderType === 'delivery' ? cleanAddress : '',
+                      customerLatitude: customerLatitude,
+                      customerLongitude: customerLongitude,
                       orderType,
                       paymentMethod,
                       notes: orderNotes.trim(),
@@ -2887,13 +3031,16 @@ function ActiveCustomerMenuView({
                       savedRes.order?.branchName || branchTitle;
                     const authoritativeZone =
                       savedRes.order?.deliveryZoneName || zoneTitle;
+                    const authoritativeCustomerMapUrl =
+                      savedRes.order?.customerMapsUrl || previewCustomerMapUrl;
 
                     const finalWaMsg = buildWhatsAppMessage(
                       finalOrderId,
                       authoritativeFee,
                       authoritativeTotal,
                       authoritativeBranch,
-                      authoritativeZone
+                      authoritativeZone,
+                      authoritativeCustomerMapUrl
                     );
                     const finalWaUrl = waDigits
                       ? `https://wa.me/${waDigits}?text=${encodeURIComponent(
@@ -3025,17 +3172,194 @@ function ActiveCustomerMenuView({
 
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1">
-                      {isRtl ? 'رقم موبايلك *' : 'Phone Number *'}
+                      {isRtl ? 'رقم الموبايل الأساسي *' : 'Primary Mobile Number *'}
                     </label>
                     <input
                       type="tel"
+                      inputMode="numeric"
                       dir="ltr"
                       required
                       value={customerPhone}
-                      onChange={(e) => setCustomerPhone(e.target.value)}
+                      onChange={(e) => {
+                        const sanitized = sanitizeEgyptianMobileInput(e.target.value);
+                        setCustomerPhone(sanitized);
+                        if (whatsappSameAsPrimary) {
+                          setWhatsappNumber(sanitized);
+                          setPhoneErrors((prev) => ({
+                            ...prev,
+                            customerPhone: undefined,
+                            whatsappNumber: undefined,
+                          }));
+                        } else {
+                          setPhoneErrors((prev) => ({
+                            ...prev,
+                            customerPhone: undefined,
+                          }));
+                        }
+                        if (checkoutError) setCheckoutError(null);
+                      }}
+                      onBlur={() => {
+                        if (customerPhone) {
+                          const res = validateEgyptianMobile(customerPhone, {
+                            required: true,
+                            labelAr: 'رقم الموبايل الأساسي',
+                          });
+                          setPhoneErrors((prev) => ({
+                            ...prev,
+                            customerPhone: res.ok ? undefined : res.error,
+                          }));
+                        }
+                      }}
                       placeholder="01012345678"
-                      className="w-full h-10 px-3 rounded-xl border border-slate-300 bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
+                      className={`w-full h-10 px-3 rounded-xl border bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:bg-white ${
+                        phoneErrors.customerPhone
+                          ? 'border-red-400 focus:ring-red-500'
+                          : 'border-slate-300 focus:ring-slate-900'
+                      }`}
                     />
+                    {phoneErrors.customerPhone && (
+                      <p className="mt-1 text-[11px] font-bold text-red-600">
+                        {phoneErrors.customerPhone}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        {isRtl ? 'رقم هاتف إضافي (اختياري)' : 'Extra Mobile (optional)'}
+                      </label>
+                      <input
+                        type="tel"
+                        inputMode="numeric"
+                        dir="ltr"
+                        value={secondaryPhone}
+                        onChange={(e) => {
+                          const sanitized = sanitizeEgyptianMobileInput(e.target.value);
+                          setSecondaryPhone(sanitized);
+                          setPhoneErrors((prev) => ({ ...prev, secondaryPhone: undefined }));
+                          if (checkoutError) setCheckoutError(null);
+                        }}
+                        onBlur={() => {
+                          const res = validateEgyptianMobile(secondaryPhone, {
+                            required: false,
+                            labelAr: 'رقم الهاتف الإضافي',
+                          });
+                          setPhoneErrors((prev) => ({
+                            ...prev,
+                            secondaryPhone: res.ok ? undefined : res.error,
+                          }));
+                        }}
+                        placeholder="01112345678"
+                        className={`w-full h-10 px-3 rounded-xl border bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:bg-white ${
+                          phoneErrors.secondaryPhone
+                            ? 'border-red-400 focus:ring-red-500'
+                            : 'border-slate-300 focus:ring-slate-900'
+                        }`}
+                      />
+                      {phoneErrors.secondaryPhone && (
+                        <p className="mt-1 text-[11px] font-bold text-red-600">
+                          {phoneErrors.secondaryPhone}
+                        </p>
+                      )}
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label className="text-xs font-bold text-slate-700">
+                          {isRtl ? 'رقم الواتساب (اختياري)' : 'WhatsApp (optional)'}
+                        </label>
+                        <label className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={whatsappSameAsPrimary}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setWhatsappSameAsPrimary(checked);
+                              if (checked) {
+                                setWhatsappNumber(customerPhone);
+                                setPhoneErrors((prev) => ({
+                                  ...prev,
+                                  whatsappNumber: undefined,
+                                }));
+                              }
+                            }}
+                            className="w-3.5 h-3.5 rounded border-slate-300 text-emerald-600"
+                          />
+                          <span>{isRtl ? 'نفس رقم الموبايل' : 'Same as mobile'}</span>
+                        </label>
+                      </div>
+                      <input
+                        type="tel"
+                        inputMode="numeric"
+                        dir="ltr"
+                        value={whatsappSameAsPrimary ? customerPhone : whatsappNumber}
+                        onChange={(e) => {
+                          const sanitized = sanitizeEgyptianMobileInput(e.target.value);
+                          if (whatsappSameAsPrimary) setWhatsappSameAsPrimary(false);
+                          setWhatsappNumber(sanitized);
+                          setPhoneErrors((prev) => ({ ...prev, whatsappNumber: undefined }));
+                          if (checkoutError) setCheckoutError(null);
+                        }}
+                        onBlur={() => {
+                          const val = whatsappSameAsPrimary ? customerPhone : whatsappNumber;
+                          const res = validateEgyptianMobile(val, {
+                            required: false,
+                            labelAr: 'رقم الواتساب',
+                          });
+                          setPhoneErrors((prev) => ({
+                            ...prev,
+                            whatsappNumber: res.ok ? undefined : res.error,
+                          }));
+                        }}
+                        placeholder="01212345678"
+                        className={`w-full h-10 px-3 rounded-xl border bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:bg-white ${
+                          phoneErrors.whatsappNumber
+                            ? 'border-red-400 focus:ring-red-500'
+                            : 'border-slate-300 focus:ring-slate-900'
+                        }`}
+                      />
+                      {phoneErrors.whatsappNumber && (
+                        <p className="mt-1 text-[11px] font-bold text-red-600">
+                          {phoneErrors.whatsappNumber}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      {isRtl ? 'رقم التليفون الأرضي (اختياري)' : 'Landline Phone (optional)'}
+                    </label>
+                    <input
+                      type="tel"
+                      inputMode="numeric"
+                      dir="ltr"
+                      value={landline}
+                      onChange={(e) => {
+                        setLandline(sanitizeEgyptianLandlineInput(e.target.value));
+                        setPhoneErrors((prev) => ({ ...prev, landline: undefined }));
+                        if (checkoutError) setCheckoutError(null);
+                      }}
+                      onBlur={() => {
+                        const res = validateEgyptianLandline(landline);
+                        setPhoneErrors((prev) => ({
+                          ...prev,
+                          landline: res.ok ? undefined : res.error,
+                        }));
+                      }}
+                      placeholder="0223456789"
+                      className={`w-full h-10 px-3 rounded-xl border bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:bg-white ${
+                        phoneErrors.landline
+                          ? 'border-red-400 focus:ring-red-500'
+                          : 'border-slate-300 focus:ring-slate-900'
+                      }`}
+                    />
+                    {phoneErrors.landline && (
+                      <p className="mt-1 text-[11px] font-bold text-red-600">
+                        {phoneErrors.landline}
+                      </p>
+                    )}
                   </div>
 
                   {orderType === 'delivery' && (
@@ -3054,7 +3378,7 @@ function ActiveCustomerMenuView({
                           <button
                             type="button"
                             disabled={geoLoading}
-                            onClick={handleLocateNearestBranch}
+                            onClick={handleCaptureCustomerLocation}
                             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-[11px] font-bold cursor-pointer"
                           >
                             <LocateFixed
@@ -3098,39 +3422,46 @@ function ActiveCustomerMenuView({
                             </p>
                           )}
 
-                          {geoStatusMsg && (
-                            <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
-                              {geoStatusMsg}
-                            </p>
-                          )}
-
                           <div>
                             <label className="block text-[11px] font-bold text-slate-700 mb-1">
                               {isRtl ? 'اختر الفرع *' : 'Select Branch *'}
                             </label>
-                            <select
-                              value={selectedBranchId}
-                              onChange={(e) => {
-                                const nextId = e.target.value;
-                                setSelectedBranchId(nextId);
-                                setSelectedZoneId('');
-                                setNearestDistanceKm(null);
-                                setCheckoutError(null);
-                              }}
-                              className="w-full h-10 px-3 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
-                            >
-                              <option value="">
-                                {isRtl
-                                  ? '-- اختر الفرع أولاً --'
-                                  : '-- Select a branch first --'}
-                              </option>
-                              {deliveryBranches.map((b) => (
-                                <option key={b.id} value={b.id}>
-                                  {b.name}
-                                  {b.address ? ` — ${b.address}` : ''}
+                            <div className="flex items-center gap-2">
+                              <select
+                                value={selectedBranchId}
+                                onChange={(e) => {
+                                  const nextId = e.target.value;
+                                  setSelectedBranchId(nextId);
+                                  setSelectedZoneId('');
+                                  setNearestDistanceKm(null);
+                                  setCheckoutError(null);
+                                }}
+                                className="flex-1 h-10 px-3 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                              >
+                                <option value="">
+                                  {isRtl
+                                    ? '-- اختر الفرع أولاً --'
+                                    : '-- Select a branch first --'}
                                 </option>
-                              ))}
-                            </select>
+                                {deliveryBranches.map((b) => (
+                                  <option key={b.id} value={b.id}>
+                                    {b.name}
+                                    {b.address ? ` — ${b.address}` : ''}
+                                  </option>
+                                ))}
+                              </select>
+                              {selectedBranch?.googleMapsUrl && (
+                                <a
+                                  href={selectedBranch.googleMapsUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="h-10 px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-extrabold inline-flex items-center gap-1 shrink-0"
+                                >
+                                  <Navigation className="w-3.5 h-3.5" />
+                                  <span>{isRtl ? 'الاتجاهات' : 'Directions'}</span>
+                                </a>
+                              )}
+                            </div>
                           </div>
 
                           {selectedBranchId && (
@@ -3204,31 +3535,105 @@ function ActiveCustomerMenuView({
                           ? 'فرع الاستلام (اختياري)'
                           : 'Pickup Branch (optional)'}
                       </label>
-                      <select
-                        value={selectedBranchId}
-                        onChange={(e) => {
-                          setSelectedBranchId(e.target.value);
-                          setSelectedZoneId('');
-                        }}
-                        className="w-full h-10 px-3 rounded-xl border border-slate-300 bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
-                      >
-                        <option value="">
-                          {isRtl ? '-- أي فرع --' : '-- Any branch --'}
-                        </option>
-                        {deliveryBranches.map((b) => (
-                          <option key={b.id} value={b.id}>
-                            {b.name}
+                      <div className="flex items-center gap-2">
+                        <select
+                          value={selectedBranchId}
+                          onChange={(e) => {
+                            setSelectedBranchId(e.target.value);
+                            setSelectedZoneId('');
+                          }}
+                          className="flex-1 h-10 px-3 rounded-xl border border-slate-300 bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
+                        >
+                          <option value="">
+                            {isRtl ? '-- أي فرع --' : '-- Any branch --'}
                           </option>
-                        ))}
-                      </select>
+                          {deliveryBranches.map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.name}
+                            </option>
+                          ))}
+                        </select>
+                        {selectedBranch?.googleMapsUrl && (
+                          <a
+                            href={selectedBranch.googleMapsUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="h-10 px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-extrabold inline-flex items-center gap-1 shrink-0"
+                          >
+                            <Navigation className="w-3.5 h-3.5" />
+                            <span>{isRtl ? 'الاتجاهات' : 'Directions'}</span>
+                          </a>
+                        )}
+                      </div>
                     </div>
                   )}
 
                   {orderType === 'delivery' && (
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1">
-                        {isRtl ? 'العنوان بالتفصيل *' : 'Delivery Address *'}
-                      </label>
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="block text-xs font-bold text-slate-700">
+                          {isRtl ? 'العنوان بالتفصيل *' : 'Delivery Address *'}
+                        </label>
+                        <button
+                          type="button"
+                          disabled={geoLoading}
+                          onClick={handleCaptureCustomerLocation}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-800 text-[11px] font-extrabold cursor-pointer"
+                        >
+                          <LocateFixed
+                            className={`w-3.5 h-3.5 text-emerald-600 ${
+                              geoLoading ? 'animate-spin' : ''
+                            }`}
+                          />
+                          <span>
+                            {geoLoading
+                              ? isRtl
+                                ? 'جاري التحديد...'
+                                : 'Locating...'
+                              : isRtl
+                              ? 'حدد موقعي'
+                              : 'Detect my location'}
+                          </span>
+                        </button>
+                      </div>
+
+                      {customerLatitude !== null && customerLongitude !== null && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px]">
+                          <span className="inline-flex items-center gap-1.5 font-extrabold text-emerald-800">
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>{isRtl ? 'تم تحديد موقعك' : 'Your location is captured'}</span>
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <a
+                              href={`https://www.google.com/maps?q=${customerLatitude},${customerLongitude}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>{isRtl ? 'عرض على الخريطة' : 'View on map'}</span>
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCustomerLatitude(null);
+                                setCustomerLongitude(null);
+                              }}
+                              title={isRtl ? 'إلغاء الموقع' : 'Clear location'}
+                              className="p-1 rounded-md text-emerald-700 hover:bg-emerald-100 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {geoStatusMsg && customerLatitude === null && (
+                        <p className="text-[11px] font-semibold text-slate-500">
+                          {geoStatusMsg}
+                        </p>
+                      )}
+
                       <input
                         type="text"
                         required

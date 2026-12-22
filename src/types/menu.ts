@@ -229,6 +229,7 @@ export interface BranchRecord {
   name: string;
   address: string;
   phone: string;
+  googleMapsUrl?: string;
   latitude: number | null;
   longitude: number | null;
   isActive: boolean;
@@ -263,7 +264,13 @@ export interface MenuOrder {
   deliveryZoneName?: string;
   customerName: string;
   customerPhone: string;
+  secondaryPhone?: string;
+  whatsappNumber?: string;
+  landline?: string;
   customerAddress: string;
+  customerLatitude?: number | null;
+  customerLongitude?: number | null;
+  customerMapsUrl?: string;
   orderType: OrderType;
   paymentMethod: OrderPaymentMethod;
   notes: string;

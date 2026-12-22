@@ -63,7 +63,11 @@ import {
   apiUpdateAdminAccount,
   apiUpdateOrderStatus,
 } from '../utils/apiClient';
-import { buildSocialWhatsAppUrl } from '../utils/phone';
+import {
+  buildEgyptWhatsAppUrlFromMobile,
+  buildSocialWhatsAppUrl,
+  buildTelHref,
+} from '../utils/phone';
 import { LanguageSwitch } from './LanguageSwitch';
 import { CustomerMenuView } from './CustomerMenuView';
 import { SelectivePartColorsEditor } from './SelectivePartColorsEditor';
@@ -312,6 +316,9 @@ export function ClientDashboard({
         o.id.toLowerCase().includes(q) ||
         o.customerName.toLowerCase().includes(q) ||
         o.customerPhone.toLowerCase().includes(q) ||
+        (o.secondaryPhone || '').toLowerCase().includes(q) ||
+        (o.whatsappNumber || '').toLowerCase().includes(q) ||
+        (o.landline || '').toLowerCase().includes(q) ||
         o.restaurantName.toLowerCase().includes(q)
       );
     });
@@ -1722,7 +1729,24 @@ export function ClientDashboard({
                       : isRtl
                       ? 'توصيل دليفري'
                       : 'Delivery';
-                  const customerWaUrl = buildSocialWhatsAppUrl(order.customerPhone);
+                  const toOrderWaHref = (mobileNum: string) =>
+                    buildEgyptWhatsAppUrlFromMobile(mobileNum) ||
+                    buildSocialWhatsAppUrl(mobileNum);
+                  const customerWaUrl = toOrderWaHref(order.customerPhone);
+                  const secondaryWaUrl = order.secondaryPhone
+                    ? toOrderWaHref(order.secondaryPhone)
+                    : '';
+                  const explicitWaUrl = order.whatsappNumber
+                    ? toOrderWaHref(order.whatsappNumber)
+                    : '';
+                  const customerMapHref =
+                    (order.customerMapsUrl || '').trim() ||
+                    (order.customerLatitude !== null &&
+                    order.customerLatitude !== undefined &&
+                    order.customerLongitude !== null &&
+                    order.customerLongitude !== undefined
+                      ? `https://www.google.com/maps?q=${order.customerLatitude},${order.customerLongitude}`
+                      : '');
 
                   return (
                     <div
@@ -1790,34 +1814,140 @@ export function ClientDashboard({
                       </div>
 
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs bg-slate-50 rounded-xl p-3.5 border border-slate-100">
-                        <div className="space-y-1">
+                        <div className="space-y-1.5">
                           <span className="font-bold text-slate-500 block">
                             {isRtl ? 'بيانات العميل' : 'Customer'}
                           </span>
                           <p className="font-extrabold text-slate-900 text-sm">
                             {order.customerName}
                           </p>
-                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+
+                          {/* Primary Mobile */}
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            <span className="text-[11px] font-bold text-slate-500">
+                              {isRtl ? 'موبايل:' : 'Mobile:'}
+                            </span>
                             <a
-                              href={`tel:${order.customerPhone}`}
+                              href={buildTelHref(order.customerPhone)}
                               dir="ltr"
-                              className="inline-flex items-center gap-1 font-bold text-slate-700 hover:text-slate-900 tabular-nums"
+                              className="inline-flex items-center gap-1 font-bold text-slate-800 hover:text-slate-950 tabular-nums"
                             >
                               <Phone className="w-3.5 h-3.5 text-emerald-600" />
                               <span>{order.customerPhone}</span>
+                            </a>
+                            <a
+                              href={buildTelHref(order.customerPhone)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-800 text-[11px] font-bold"
+                            >
+                              <Phone className="w-3 h-3 text-emerald-600" />
+                              <span>{isRtl ? 'اتصال' : 'Call'}</span>
                             </a>
                             {customerWaUrl && (
                               <a
                                 href={customerWaUrl}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white font-bold"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold"
                               >
                                 <MessageCircle className="w-3 h-3" />
                                 <span>{isRtl ? 'واتساب' : 'WhatsApp'}</span>
                               </a>
                             )}
                           </div>
+
+                          {/* Secondary Mobile */}
+                          {order.secondaryPhone && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11px] font-bold text-slate-500">
+                                {isRtl ? 'إضافي:' : 'Extra:'}
+                              </span>
+                              <a
+                                href={buildTelHref(order.secondaryPhone)}
+                                dir="ltr"
+                                className="inline-flex items-center gap-1 font-bold text-slate-800 hover:text-slate-950 tabular-nums"
+                              >
+                                <Phone className="w-3.5 h-3.5 text-emerald-600" />
+                                <span>{order.secondaryPhone}</span>
+                              </a>
+                              <a
+                                href={buildTelHref(order.secondaryPhone)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-800 text-[11px] font-bold"
+                              >
+                                <Phone className="w-3 h-3 text-emerald-600" />
+                                <span>{isRtl ? 'اتصال' : 'Call'}</span>
+                              </a>
+                              {secondaryWaUrl && (
+                                <a
+                                  href={secondaryWaUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold"
+                                >
+                                  <MessageCircle className="w-3 h-3" />
+                                  <span>{isRtl ? 'واتساب' : 'WhatsApp'}</span>
+                                </a>
+                              )}
+                            </div>
+                          )}
+
+                          {/* WhatsApp Number */}
+                          {order.whatsappNumber && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11px] font-bold text-slate-500">
+                                {isRtl ? 'واتساب:' : 'WhatsApp:'}
+                              </span>
+                              <a
+                                href={buildTelHref(order.whatsappNumber)}
+                                dir="ltr"
+                                className="inline-flex items-center gap-1 font-bold text-slate-800 hover:text-slate-950 tabular-nums"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                                <span>{order.whatsappNumber}</span>
+                              </a>
+                              <a
+                                href={buildTelHref(order.whatsappNumber)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-800 text-[11px] font-bold"
+                              >
+                                <Phone className="w-3 h-3 text-emerald-600" />
+                                <span>{isRtl ? 'اتصال' : 'Call'}</span>
+                              </a>
+                              {explicitWaUrl && (
+                                <a
+                                  href={explicitWaUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold"
+                                >
+                                  <MessageCircle className="w-3 h-3" />
+                                  <span>{isRtl ? 'واتساب' : 'WhatsApp'}</span>
+                                </a>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Landline */}
+                          {order.landline && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11px] font-bold text-slate-500">
+                                {isRtl ? 'أرضي:' : 'Landline:'}
+                              </span>
+                              <a
+                                href={buildTelHref(order.landline)}
+                                dir="ltr"
+                                className="inline-flex items-center gap-1 font-bold text-slate-800 hover:text-slate-950 tabular-nums"
+                              >
+                                <Phone className="w-3.5 h-3.5 text-slate-600" />
+                                <span>{order.landline}</span>
+                              </a>
+                              <a
+                                href={buildTelHref(order.landline)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-800 text-[11px] font-bold"
+                              >
+                                <Phone className="w-3 h-3 text-slate-600" />
+                                <span>{isRtl ? 'اتصال' : 'Call'}</span>
+                              </a>
+                            </div>
+                          )}
                         </div>
 
                         <div className="space-y-1">
@@ -1850,6 +1980,23 @@ export function ClientDashboard({
                               <MapPin className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
                               <span>{order.customerAddress}</span>
                             </p>
+                          )}
+                          {customerMapHref && (
+                            <div className="pt-1">
+                              <a
+                                href={customerMapHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>
+                                  {isRtl
+                                    ? 'موقع العميل على الخريطة'
+                                    : 'Customer Location on Map'}
+                                </span>
+                              </a>
+                            </div>
                           )}
                         </div>
 
@@ -1958,6 +2105,24 @@ export function ClientDashboard({
                 <strong>{isRtl ? 'الموبايل:' : 'Phone:'}</strong>{' '}
                 <span dir="ltr">{printingOrder.customerPhone}</span>
               </p>
+              {printingOrder.secondaryPhone && (
+                <p>
+                  <strong>{isRtl ? 'هاتف إضافي:' : 'Extra Phone:'}</strong>{' '}
+                  <span dir="ltr">{printingOrder.secondaryPhone}</span>
+                </p>
+              )}
+              {printingOrder.whatsappNumber && (
+                <p>
+                  <strong>{isRtl ? 'واتساب:' : 'WhatsApp:'}</strong>{' '}
+                  <span dir="ltr">{printingOrder.whatsappNumber}</span>
+                </p>
+              )}
+              {printingOrder.landline && (
+                <p>
+                  <strong>{isRtl ? 'أرضي:' : 'Landline:'}</strong>{' '}
+                  <span dir="ltr">{printingOrder.landline}</span>
+                </p>
+              )}
               {printingOrder.branchName && (
                 <p>
                   <strong>{isRtl ? 'الفرع:' : 'Branch:'}</strong>{' '}
@@ -1974,6 +2139,12 @@ export function ClientDashboard({
                 <p>
                   <strong>{isRtl ? 'العنوان:' : 'Address:'}</strong>{' '}
                   {printingOrder.customerAddress}
+                </p>
+              )}
+              {printingOrder.customerMapsUrl && (
+                <p>
+                  <strong>{isRtl ? 'الموقع:' : 'Map:'}</strong>{' '}
+                  <span dir="ltr" className="break-all">{printingOrder.customerMapsUrl}</span>
                 </p>
               )}
               <p>

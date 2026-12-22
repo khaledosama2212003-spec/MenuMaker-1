@@ -57,6 +57,13 @@ import {
   validateAndBuildMediaKey,
   type R2Bucket,
 } from './r2.js';
+import {
+  extractCoordsFromGoogleMapsUrl,
+  validateEgyptCustomerCoordinates,
+  validateEgyptianLandline,
+  validateEgyptianMobile,
+  validateGoogleMapsUrl,
+} from './validation.js';
 
 function setNoStoreHeaders(res: express.Response) {
   res.setHeader(
@@ -579,8 +586,12 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
       const name = String(req.body?.name || '').trim();
       const address = String(req.body?.address || '').trim();
       const phone = String(req.body?.phone || '').trim();
-      const lat = parseCoord(req.body?.latitude, -90, 90);
-      const lng = parseCoord(req.body?.longitude, -180, 180);
+      const mapsCheck = validateGoogleMapsUrl(req.body?.googleMapsUrl);
+      if (!mapsCheck.ok) {
+        return res.status(400).json({ ok: false, error: mapsCheck.error });
+      }
+      let lat = parseCoord(req.body?.latitude, -90, 90);
+      let lng = parseCoord(req.body?.longitude, -180, 180);
       if (!name) {
         return res.status(400).json({ ok: false, error: 'اسم الفرع مطلوب' });
       }
@@ -593,6 +604,13 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
           error: 'يرجى إدخال خط العرض وخط الطول معاً أو تركهما فارغين',
         });
       }
+      if (lat === null && lng === null && mapsCheck.url) {
+        const extracted = extractCoordsFromGoogleMapsUrl(mapsCheck.url);
+        if (extracted) {
+          lat = extracted.latitude;
+          lng = extracted.longitude;
+        }
+      }
       const sortOrder = Number.isFinite(Number(req.body?.sortOrder))
         ? Math.round(Number(req.body.sortOrder))
         : 0;
@@ -600,6 +618,7 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
         name,
         address,
         phone,
+        googleMapsUrl: mapsCheck.url,
         latitude: lat,
         longitude: lng,
         isActive: req.body?.isActive !== false,
@@ -619,8 +638,12 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
       const name = String(req.body?.name || '').trim();
       const address = String(req.body?.address || '').trim();
       const phone = String(req.body?.phone || '').trim();
-      const lat = parseCoord(req.body?.latitude, -90, 90);
-      const lng = parseCoord(req.body?.longitude, -180, 180);
+      const mapsCheck = validateGoogleMapsUrl(req.body?.googleMapsUrl);
+      if (!mapsCheck.ok) {
+        return res.status(400).json({ ok: false, error: mapsCheck.error });
+      }
+      let lat = parseCoord(req.body?.latitude, -90, 90);
+      let lng = parseCoord(req.body?.longitude, -180, 180);
       if (!name) {
         return res.status(400).json({ ok: false, error: 'اسم الفرع مطلوب' });
       }
@@ -633,6 +656,13 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
           error: 'يرجى إدخال خط العرض وخط الطول معاً أو تركهما فارغين',
         });
       }
+      if (lat === null && lng === null && mapsCheck.url) {
+        const extracted = extractCoordsFromGoogleMapsUrl(mapsCheck.url);
+        if (extracted) {
+          lat = extracted.latitude;
+          lng = extracted.longitude;
+        }
+      }
       const sortOrder = Number.isFinite(Number(req.body?.sortOrder))
         ? Math.round(Number(req.body.sortOrder))
         : 0;
@@ -640,6 +670,7 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
         name,
         address,
         phone,
+        googleMapsUrl: mapsCheck.url,
         latitude: lat,
         longitude: lng,
         isActive: req.body?.isActive !== false,
@@ -837,7 +868,6 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
       const menuId = String(req.body?.menuId || '').trim();
       const restaurantName = String(req.body?.restaurantName || '').trim();
       const customerName = String(req.body?.customerName || '').trim();
-      const customerPhone = String(req.body?.customerPhone || '').trim();
       const customerAddress = String(req.body?.customerAddress || '').trim();
       const orderType = req.body?.orderType === 'pickup' ? 'pickup' : 'delivery';
       const requestedBranchId = String(req.body?.branchId || '').trim();
@@ -851,22 +881,62 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
       const whatsappUrl = String(req.body?.whatsappUrl || '').trim();
       const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
 
-      if (!customerName || !customerPhone) {
+      if (!customerName) {
         return res.status(400).json({
           ok: false,
-          error: 'Customer name and phone are required',
+          error: 'يرجى إدخال اسم العميل',
         });
       }
+
+      const primaryPhoneCheck = validateEgyptianMobile(
+        String(req.body?.customerPhone || ''),
+        { required: true, labelAr: 'رقم الموبايل الأساسي' }
+      );
+      if (!primaryPhoneCheck.ok) {
+        return res.status(400).json({ ok: false, error: primaryPhoneCheck.error });
+      }
+
+      const secondaryPhoneCheck = validateEgyptianMobile(
+        String(req.body?.secondaryPhone || ''),
+        { required: false, labelAr: 'رقم الهاتف الإضافي' }
+      );
+      if (!secondaryPhoneCheck.ok) {
+        return res.status(400).json({ ok: false, error: secondaryPhoneCheck.error });
+      }
+
+      const whatsappCheck = validateEgyptianMobile(
+        String(req.body?.whatsappNumber || ''),
+        { required: false, labelAr: 'رقم الواتساب' }
+      );
+      if (!whatsappCheck.ok) {
+        return res.status(400).json({ ok: false, error: whatsappCheck.error });
+      }
+
+      const landlineCheck = validateEgyptianLandline(
+        String(req.body?.landline || '')
+      );
+      if (!landlineCheck.ok) {
+        return res.status(400).json({ ok: false, error: landlineCheck.error });
+      }
+
+      const coordsCheck = validateEgyptCustomerCoordinates(
+        req.body?.customerLatitude,
+        req.body?.customerLongitude
+      );
+      if (!coordsCheck.ok) {
+        return res.status(400).json({ ok: false, error: coordsCheck.error });
+      }
+
       if (orderType === 'delivery' && !customerAddress) {
         return res.status(400).json({
           ok: false,
-          error: 'Delivery address is required',
+          error: 'يرجى كتابة عنوان التوصيل بالتفصيل',
         });
       }
       if (rawItems.length === 0) {
         return res.status(400).json({
           ok: false,
-          error: 'Cart cannot be empty',
+          error: 'السلة فارغة',
         });
       }
 
@@ -918,8 +988,14 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
         deliveryZoneId: resolvedDelivery.deliveryZoneId,
         deliveryZoneName: resolvedDelivery.deliveryZoneName,
         customerName: customerName.slice(0, 120),
-        customerPhone: customerPhone.slice(0, 40),
+        customerPhone: primaryPhoneCheck.value,
+        secondaryPhone: secondaryPhoneCheck.value,
+        whatsappNumber: whatsappCheck.value,
+        landline: landlineCheck.value,
         customerAddress: customerAddress.slice(0, 300),
+        customerLatitude: coordsCheck.latitude,
+        customerLongitude: coordsCheck.longitude,
+        customerMapsUrl: coordsCheck.mapsUrl,
         orderType,
         paymentMethod,
         notes: notes.slice(0, 400),

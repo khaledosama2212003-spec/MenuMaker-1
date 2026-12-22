@@ -4,6 +4,7 @@ import {
   Building2,
   Clock,
   DollarSign,
+  ExternalLink,
   MapPin,
   Navigation,
   Pencil,
@@ -26,6 +27,10 @@ import {
   apiToggleBranch,
   apiToggleDeliveryZone,
 } from '../utils/apiClient';
+import {
+  extractCoordsFromGoogleMapsUrl,
+  validateGoogleMapsUrl,
+} from '../utils/phone';
 
 interface AdminBranchesZonesPanelProps {
   mode: 'branches' | 'zones';
@@ -38,6 +43,7 @@ interface BranchFormState {
   name: string;
   address: string;
   phone: string;
+  googleMapsUrl: string;
   latitude: string;
   longitude: string;
   sortOrder: string;
@@ -58,6 +64,7 @@ const EMPTY_BRANCH_FORM: BranchFormState = {
   name: '',
   address: '',
   phone: '',
+  googleMapsUrl: '',
   latitude: '',
   longitude: '',
   sortOrder: '0',
@@ -156,6 +163,7 @@ export function AdminBranchesZonesPanel({
       name: branch.name,
       address: branch.address,
       phone: branch.phone,
+      googleMapsUrl: branch.googleMapsUrl || '',
       latitude:
         branch.latitude !== null && branch.latitude !== undefined
           ? String(branch.latitude)
@@ -171,11 +179,28 @@ export function AdminBranchesZonesPanel({
     setBranchModalOpen(true);
   };
 
+  const handleBranchMapsUrlChange = (nextUrl: string) => {
+    const extracted = extractCoordsFromGoogleMapsUrl(nextUrl);
+    setBranchForm((prev) => ({
+      ...prev,
+      googleMapsUrl: nextUrl,
+      latitude: extracted ? String(extracted.latitude) : prev.latitude,
+      longitude: extracted ? String(extracted.longitude) : prev.longitude,
+    }));
+    if (branchFormError) setBranchFormError(null);
+  };
+
   const handleSaveBranch = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = branchForm.name.trim();
     if (!cleanName) {
       setBranchFormError(isRtl ? 'اسم الفرع مطلوب' : 'Branch name is required');
+      return;
+    }
+
+    const mapsCheck = validateGoogleMapsUrl(branchForm.googleMapsUrl);
+    if (!mapsCheck.ok) {
+      setBranchFormError(mapsCheck.error);
       return;
     }
 
@@ -210,6 +235,12 @@ export function AdminBranchesZonesPanel({
         );
         return;
       }
+    } else if (mapsCheck.url) {
+      const extracted = extractCoordsFromGoogleMapsUrl(mapsCheck.url);
+      if (extracted) {
+        latNum = extracted.latitude;
+        lngNum = extracted.longitude;
+      }
     }
 
     const sortNum = Number(branchForm.sortOrder);
@@ -221,6 +252,7 @@ export function AdminBranchesZonesPanel({
         name: cleanName,
         address: branchForm.address.trim(),
         phone: branchForm.phone.trim(),
+        googleMapsUrl: mapsCheck.url,
         latitude: latNum,
         longitude: lngNum,
         isActive: branchForm.isActive,
@@ -710,18 +742,31 @@ export function AdminBranchesZonesPanel({
                             (isRtl ? 'بدون رقم تليفون' : 'No phone provided')}
                         </span>
                       </div>
-                      <div className="flex items-center gap-2">
-                        <Navigation className="w-4 h-4 text-slate-500 shrink-0" />
-                        {hasCoords ? (
-                          <span dir="ltr" className="font-mono text-[11px] tabular-nums">
-                            {branch.latitude}, {branch.longitude}
-                          </span>
-                        ) : (
-                          <span className="text-slate-400">
-                            {isRtl
-                              ? 'إحداثيات GPS غير محددة (اختياري)'
-                              : 'GPS coordinates not set (optional)'}
-                          </span>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Navigation className="w-4 h-4 text-slate-500 shrink-0" />
+                          {hasCoords ? (
+                            <span dir="ltr" className="font-mono text-[11px] tabular-nums">
+                              {branch.latitude}, {branch.longitude}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">
+                              {isRtl
+                                ? 'إحداثيات GPS غير محددة (اختياري)'
+                                : 'GPS coordinates not set (optional)'}
+                            </span>
+                          )}
+                        </div>
+                        {branch.googleMapsUrl && (
+                          <a
+                            href={branch.googleMapsUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-800 text-[11px] font-extrabold"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>{isRtl ? 'فتح المابس' : 'Open Maps'}</span>
+                          </a>
                         )}
                       </div>
                     </div>
@@ -1079,6 +1124,67 @@ export function AdminBranchesZonesPanel({
                     className="w-full h-10 px-3 rounded-xl border border-slate-300 bg-slate-50 focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  {isRtl ? 'لينك جوجل مابس (اختياري)' : 'Google Maps Link (optional)'}
+                </label>
+                {(() => {
+                  const rawMaps = branchForm.googleMapsUrl.trim();
+                  const mapsCheck = validateGoogleMapsUrl(rawMaps);
+                  const extracted = rawMaps ? extractCoordsFromGoogleMapsUrl(rawMaps) : null;
+                  const canOpen = Boolean(rawMaps && mapsCheck.ok);
+                  return (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="url"
+                          dir="ltr"
+                          value={branchForm.googleMapsUrl}
+                          onChange={(e) => handleBranchMapsUrlChange(e.target.value)}
+                          placeholder="https://maps.google.com/... or https://maps.app.goo.gl/..."
+                          className="flex-1 h-10 px-3 rounded-xl border border-slate-300 bg-slate-50 focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white text-xs sm:text-sm"
+                        />
+                        {canOpen ? (
+                          <a
+                            href={mapsCheck.ok ? mapsCheck.url : '#'}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="h-10 px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>{isRtl ? 'فتح اللينك' : 'Open Link'}</span>
+                          </a>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled
+                            className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-100 text-slate-400 text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-not-allowed"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>{isRtl ? 'فتح اللينك' : 'Open Link'}</span>
+                          </button>
+                        )}
+                      </div>
+                      {rawMaps && !mapsCheck.ok ? (
+                        <p className="text-[11px] font-bold text-red-600">{mapsCheck.error}</p>
+                      ) : extracted ? (
+                        <p className="text-[11px] font-bold text-emerald-700">
+                          {isRtl
+                            ? `تم استخراج الإحداثيات تلقائياً من اللينك (${extracted.latitude}, ${extracted.longitude})`
+                            : `Coordinates auto-extracted (${extracted.latitude}, ${extracted.longitude})`}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-slate-500">
+                          {isRtl
+                            ? 'لو اللينك فيه @lat,lng أو q= أو ll= هيتم استخراج الإحداثيات تلقائياً. الروابط المختصرة بتتحفظ كما هي.'
+                            : 'Links with @lat,lng, q=, or ll= auto-fill coordinates. Shortened links are saved as-is.'}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

@@ -325,7 +325,13 @@ export const D1_SCHEMA_STATEMENTS = [
     delivery_zone_name TEXT DEFAULT '',
     customer_name TEXT NOT NULL,
     customer_phone TEXT NOT NULL,
+    secondary_phone TEXT DEFAULT '',
+    whatsapp_number TEXT DEFAULT '',
+    landline TEXT DEFAULT '',
     customer_address TEXT DEFAULT '',
+    customer_latitude REAL,
+    customer_longitude REAL,
+    customer_maps_url TEXT DEFAULT '',
     order_type TEXT NOT NULL DEFAULT 'delivery',
     payment_method TEXT NOT NULL DEFAULT 'cash',
     notes TEXT DEFAULT '',
@@ -591,7 +597,13 @@ const D1_COLUMN_MIGRATIONS: Record<string, Array<{ name: string; alterSql: strin
     { name: 'delivery_zone_name', alterSql: `ALTER TABLE orders ADD COLUMN delivery_zone_name TEXT DEFAULT ''` },
     { name: 'customer_name', alterSql: `ALTER TABLE orders ADD COLUMN customer_name TEXT NOT NULL DEFAULT ''` },
     { name: 'customer_phone', alterSql: `ALTER TABLE orders ADD COLUMN customer_phone TEXT NOT NULL DEFAULT ''` },
+    { name: 'secondary_phone', alterSql: `ALTER TABLE orders ADD COLUMN secondary_phone TEXT DEFAULT ''` },
+    { name: 'whatsapp_number', alterSql: `ALTER TABLE orders ADD COLUMN whatsapp_number TEXT DEFAULT ''` },
+    { name: 'landline', alterSql: `ALTER TABLE orders ADD COLUMN landline TEXT DEFAULT ''` },
     { name: 'customer_address', alterSql: `ALTER TABLE orders ADD COLUMN customer_address TEXT DEFAULT ''` },
+    { name: 'customer_latitude', alterSql: `ALTER TABLE orders ADD COLUMN customer_latitude REAL` },
+    { name: 'customer_longitude', alterSql: `ALTER TABLE orders ADD COLUMN customer_longitude REAL` },
+    { name: 'customer_maps_url', alterSql: `ALTER TABLE orders ADD COLUMN customer_maps_url TEXT DEFAULT ''` },
     { name: 'order_type', alterSql: `ALTER TABLE orders ADD COLUMN order_type TEXT NOT NULL DEFAULT 'delivery'` },
     { name: 'payment_method', alterSql: `ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'cash'` },
     { name: 'notes', alterSql: `ALTER TABLE orders ADD COLUMN notes TEXT DEFAULT ''` },
@@ -1624,10 +1636,11 @@ export async function d1CreateOrder(order: any): Promise<any> {
         `INSERT INTO orders (
           id, order_number, menu_id, short_code, restaurant_name,
           branch_id, branch_name, delivery_zone_id, delivery_zone_name,
-          customer_name, customer_phone, customer_address,
+          customer_name, customer_phone, secondary_phone, whatsapp_number, landline,
+          customer_address, customer_latitude, customer_longitude, customer_maps_url,
           order_type, payment_method, notes, subtotal, delivery_fee, total,
           status, items_json, whatsapp_url, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         order.id,
@@ -1641,7 +1654,13 @@ export async function d1CreateOrder(order: any): Promise<any> {
         order.deliveryZoneName || '',
         order.customerName,
         order.customerPhone,
+        order.secondaryPhone || '',
+        order.whatsappNumber || '',
+        order.landline || '',
         order.customerAddress,
+        order.customerLatitude ?? null,
+        order.customerLongitude ?? null,
+        order.customerMapsUrl || '',
         order.orderType,
         order.paymentMethod,
         order.notes,
@@ -1705,7 +1724,23 @@ export async function d1ListOrders(): Promise<any[]> {
       deliveryZoneName: String(row.delivery_zone_name || ''),
       customerName: String(row.customer_name || ''),
       customerPhone: String(row.customer_phone || ''),
+      secondaryPhone: String(row.secondary_phone || ''),
+      whatsappNumber: String(row.whatsapp_number || ''),
+      landline: String(row.landline || ''),
       customerAddress: String(row.customer_address || ''),
+      customerLatitude:
+        row.customer_latitude !== null &&
+        row.customer_latitude !== undefined &&
+        row.customer_latitude !== ''
+          ? Number(row.customer_latitude)
+          : null,
+      customerLongitude:
+        row.customer_longitude !== null &&
+        row.customer_longitude !== undefined &&
+        row.customer_longitude !== ''
+          ? Number(row.customer_longitude)
+          : null,
+      customerMapsUrl: String(row.customer_maps_url || ''),
       orderType: row.order_type === 'pickup' ? 'pickup' : 'delivery',
       paymentMethod:
         row.payment_method === 'vodafone_cash' ||
@@ -1746,6 +1781,7 @@ function mapD1BranchRow(row: Record<string, unknown>) {
     name: String(row.name || row.name_ar || row.name_en || ''),
     address: String(row.address || row.address_ar || row.address_en || ''),
     phone: String(row.phone || ''),
+    googleMapsUrl: String(row.google_maps_url || ''),
     latitude:
       row.latitude !== null && row.latitude !== undefined && row.latitude !== ''
         ? Number(row.latitude)
@@ -1828,6 +1864,7 @@ export async function d1CreateBranch(input: {
   name: string;
   address: string;
   phone: string;
+  googleMapsUrl?: string;
   latitude: number | null;
   longitude: number | null;
   isActive: boolean;
@@ -1841,8 +1878,8 @@ export async function d1CreateBranch(input: {
     .prepare(
       `INSERT INTO branches (
         id, menu_id, name, name_ar, name_en, address, address_ar, address_en,
-        phone, latitude, longitude, is_active, sort_order, created_at, updated_at
-      ) VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        phone, google_maps_url, latitude, longitude, is_active, sort_order, created_at, updated_at
+      ) VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       id,
@@ -1853,6 +1890,7 @@ export async function d1CreateBranch(input: {
       input.address,
       input.address,
       input.phone,
+      input.googleMapsUrl || '',
       input.latitude,
       input.longitude,
       input.isActive ? 1 : 0,
@@ -1874,6 +1912,7 @@ export async function d1UpdateBranch(
     name: string;
     address: string;
     phone: string;
+    googleMapsUrl?: string;
     latitude: number | null;
     longitude: number | null;
     isActive: boolean;
@@ -1892,7 +1931,7 @@ export async function d1UpdateBranch(
     .prepare(
       `UPDATE branches
        SET name = ?, name_ar = ?, name_en = ?, address = ?, address_ar = ?, address_en = ?,
-           phone = ?, latitude = ?, longitude = ?, is_active = ?, sort_order = ?, updated_at = ?
+           phone = ?, google_maps_url = ?, latitude = ?, longitude = ?, is_active = ?, sort_order = ?, updated_at = ?
        WHERE id = ?`
     )
     .bind(
@@ -1903,6 +1942,7 @@ export async function d1UpdateBranch(
       input.address,
       input.address,
       input.phone,
+      input.googleMapsUrl || '',
       input.latitude,
       input.longitude,
       input.isActive ? 1 : 0,
