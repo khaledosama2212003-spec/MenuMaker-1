@@ -18,11 +18,16 @@ import {
   type R2Bucket as ServerR2Bucket,
 } from '../../server/r2';
 import {
+  computeDiscountCodeStatus,
+  evaluateDiscountCode,
   extractCoordsFromGoogleMapsUrl,
+  normalizeDiscountCode,
+  validateDiscountCodePayload,
   validateEgyptCustomerCoordinates,
   validateEgyptianLandline,
   validateEgyptianMobile,
   validateGoogleMapsUrl,
+  type DiscountCodeRuleRecord,
 } from '../../server/validation';
 
 interface D1Meta {
@@ -333,6 +338,22 @@ const D1_SCHEMA_STATEMENTS = [
     value TEXT NOT NULL DEFAULT '',
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
   )`,
+  `CREATE TABLE IF NOT EXISTS discount_codes (
+    id TEXT PRIMARY KEY,
+    code TEXT UNIQUE NOT NULL,
+    discount_type TEXT NOT NULL DEFAULT 'percent',
+    discount_value REAL NOT NULL DEFAULT 0,
+    min_order_amount REAL,
+    max_discount_amount REAL,
+    usage_limit INTEGER,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    starts_at TEXT,
+    expires_at TEXT,
+    branch_id TEXT,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
   `CREATE TABLE IF NOT EXISTS orders (
     id TEXT PRIMARY KEY,
     order_number TEXT NOT NULL,
@@ -343,6 +364,9 @@ const D1_SCHEMA_STATEMENTS = [
     branch_name TEXT DEFAULT '',
     delivery_zone_id TEXT DEFAULT '',
     delivery_zone_name TEXT DEFAULT '',
+    discount_code_id TEXT DEFAULT '',
+    discount_code TEXT DEFAULT '',
+    discount_amount REAL NOT NULL DEFAULT 0,
     customer_name TEXT NOT NULL,
     customer_phone TEXT NOT NULL,
     secondary_phone TEXT DEFAULT '',
@@ -401,11 +425,15 @@ const D1_INDEX_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_branches_active ON branches(is_active)`,
   `CREATE INDEX IF NOT EXISTS idx_delivery_zones_branch_id ON delivery_zones(branch_id)`,
   `CREATE INDEX IF NOT EXISTS idx_delivery_zones_active ON delivery_zones(is_active)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_discount_codes_code ON discount_codes(code)`,
+  `CREATE INDEX IF NOT EXISTS idx_discount_codes_branch_id ON discount_codes(branch_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_discount_codes_active ON discount_codes(is_active)`,
   `CREATE INDEX IF NOT EXISTS idx_images_menu_id ON images(menu_id)`,
   `CREATE INDEX IF NOT EXISTS idx_images_public_id ON images(public_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_menu_id ON orders(menu_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_branch_id ON orders(branch_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_delivery_zone_id ON orders(delivery_zone_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_discount_code_id ON orders(discount_code_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items(order_id)`,
@@ -606,6 +634,21 @@ const D1_COLUMN_MIGRATIONS: Record<string, Array<{ name: string; alterSql: strin
     { name: 'value', alterSql: `ALTER TABLE admin_credentials ADD COLUMN value TEXT NOT NULL DEFAULT ''` },
     { name: 'updated_at', alterSql: `ALTER TABLE admin_credentials ADD COLUMN updated_at TEXT DEFAULT ''` },
   ],
+  discount_codes: [
+    { name: 'code', alterSql: `ALTER TABLE discount_codes ADD COLUMN code TEXT NOT NULL DEFAULT ''` },
+    { name: 'discount_type', alterSql: `ALTER TABLE discount_codes ADD COLUMN discount_type TEXT NOT NULL DEFAULT 'percent'` },
+    { name: 'discount_value', alterSql: `ALTER TABLE discount_codes ADD COLUMN discount_value REAL NOT NULL DEFAULT 0` },
+    { name: 'min_order_amount', alterSql: `ALTER TABLE discount_codes ADD COLUMN min_order_amount REAL` },
+    { name: 'max_discount_amount', alterSql: `ALTER TABLE discount_codes ADD COLUMN max_discount_amount REAL` },
+    { name: 'usage_limit', alterSql: `ALTER TABLE discount_codes ADD COLUMN usage_limit INTEGER` },
+    { name: 'used_count', alterSql: `ALTER TABLE discount_codes ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0` },
+    { name: 'starts_at', alterSql: `ALTER TABLE discount_codes ADD COLUMN starts_at TEXT` },
+    { name: 'expires_at', alterSql: `ALTER TABLE discount_codes ADD COLUMN expires_at TEXT` },
+    { name: 'branch_id', alterSql: `ALTER TABLE discount_codes ADD COLUMN branch_id TEXT` },
+    { name: 'is_active', alterSql: `ALTER TABLE discount_codes ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1` },
+    { name: 'created_at', alterSql: `ALTER TABLE discount_codes ADD COLUMN created_at TEXT DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE discount_codes ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
   orders: [
     { name: 'order_number', alterSql: `ALTER TABLE orders ADD COLUMN order_number TEXT NOT NULL DEFAULT ''` },
     { name: 'menu_id', alterSql: `ALTER TABLE orders ADD COLUMN menu_id TEXT NOT NULL DEFAULT ''` },
@@ -615,6 +658,9 @@ const D1_COLUMN_MIGRATIONS: Record<string, Array<{ name: string; alterSql: strin
     { name: 'branch_name', alterSql: `ALTER TABLE orders ADD COLUMN branch_name TEXT DEFAULT ''` },
     { name: 'delivery_zone_id', alterSql: `ALTER TABLE orders ADD COLUMN delivery_zone_id TEXT DEFAULT ''` },
     { name: 'delivery_zone_name', alterSql: `ALTER TABLE orders ADD COLUMN delivery_zone_name TEXT DEFAULT ''` },
+    { name: 'discount_code_id', alterSql: `ALTER TABLE orders ADD COLUMN discount_code_id TEXT DEFAULT ''` },
+    { name: 'discount_code', alterSql: `ALTER TABLE orders ADD COLUMN discount_code TEXT DEFAULT ''` },
+    { name: 'discount_amount', alterSql: `ALTER TABLE orders ADD COLUMN discount_amount REAL NOT NULL DEFAULT 0` },
     { name: 'customer_name', alterSql: `ALTER TABLE orders ADD COLUMN customer_name TEXT NOT NULL DEFAULT ''` },
     { name: 'customer_phone', alterSql: `ALTER TABLE orders ADD COLUMN customer_phone TEXT NOT NULL DEFAULT ''` },
     { name: 'secondary_phone', alterSql: `ALTER TABLE orders ADD COLUMN secondary_phone TEXT DEFAULT ''` },
@@ -2432,6 +2478,59 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       updatedAt: String(row.updated_at || ''),
     });
 
+    const mapDiscountCodeRow = (row: Record<string, unknown>) => {
+      const mapped: DiscountCodeRuleRecord = {
+        id: String(row.id || ''),
+        code: normalizeDiscountCode(row.code),
+        discountType: row.discount_type === 'fixed' ? 'fixed' : 'percent',
+        discountValue: Number(row.discount_value || 0),
+        minOrderAmount:
+          row.min_order_amount !== null &&
+          row.min_order_amount !== undefined &&
+          row.min_order_amount !== ''
+            ? Number(row.min_order_amount)
+            : null,
+        maxDiscountAmount:
+          row.max_discount_amount !== null &&
+          row.max_discount_amount !== undefined &&
+          row.max_discount_amount !== ''
+            ? Number(row.max_discount_amount)
+            : null,
+        usageLimit:
+          row.usage_limit !== null &&
+          row.usage_limit !== undefined &&
+          row.usage_limit !== ''
+            ? Math.round(Number(row.usage_limit))
+            : null,
+        usedCount: Math.max(0, Math.round(Number(row.used_count || 0))),
+        startsAt:
+          row.starts_at !== null &&
+          row.starts_at !== undefined &&
+          String(row.starts_at).trim() !== ''
+            ? String(row.starts_at)
+            : null,
+        expiresAt:
+          row.expires_at !== null &&
+          row.expires_at !== undefined &&
+          String(row.expires_at).trim() !== ''
+            ? String(row.expires_at)
+            : null,
+        branchId:
+          row.branch_id !== null &&
+          row.branch_id !== undefined &&
+          String(row.branch_id).trim() !== ''
+            ? String(row.branch_id)
+            : null,
+        isActive: Number(row.is_active ?? 1) !== 0,
+      };
+      return {
+        ...mapped,
+        status: computeDiscountCodeStatus(mapped),
+        createdAt: String(row.created_at || ''),
+        updatedAt: String(row.updated_at || ''),
+      };
+    };
+
     if (p0 === 'delivery-options' && method === 'GET' && !p1) {
       const [brRes, znRes] = await Promise.all([
         db
@@ -2913,6 +3012,324 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       }
     }
 
+    // ── DISCOUNT CODES ─────────────────────────────────────────
+    if (p0 === 'discount-codes') {
+      if (method === 'POST' && p1 === 'validate' && !p2) {
+        const body = await readJsonBody(request);
+        const code = normalizeDiscountCode(body.code);
+        if (!code) {
+          return jsonResponse({ ok: false, error: 'يرجى إدخال كود الخصم' }, 400);
+        }
+        const subtotalNum = Number(body.subtotal ?? 0);
+        if (!Number.isFinite(subtotalNum) || subtotalNum < 0) {
+          return jsonResponse({ ok: false, error: 'مجموع الطلب غير صالح' }, 400);
+        }
+        const branchId = String(body.branchId || '').trim();
+        const row = await db
+          .prepare(`SELECT * FROM discount_codes WHERE upper(code) = ? LIMIT 1`)
+          .bind(code)
+          .first<Record<string, unknown>>();
+        if (!row) {
+          return jsonResponse(
+            {
+              ok: false,
+              reason: 'not_found',
+              error: 'كود الخصم غير صحيح أو غير موجود',
+            },
+            400,
+            NO_STORE_HEADERS
+          );
+        }
+        const dc = mapDiscountCodeRow(row);
+        const evalRes = evaluateDiscountCode(dc, {
+          subtotal: subtotalNum,
+          branchId,
+        });
+        if (!evalRes.ok) {
+          return jsonResponse(
+            {
+              ok: false,
+              reason: evalRes.reason,
+              error: evalRes.error,
+            },
+            400,
+            NO_STORE_HEADERS
+          );
+        }
+        const cleanSubtotal = Math.max(0, Math.round(subtotalNum * 100) / 100);
+        return jsonResponse(
+          {
+            ok: true,
+            discountCode: {
+              id: dc.id,
+              code: dc.code,
+              discountType: dc.discountType,
+              discountValue: dc.discountValue,
+              minOrderAmount: dc.minOrderAmount,
+              maxDiscountAmount: dc.maxDiscountAmount,
+              branchId: dc.branchId,
+            },
+            discountAmount: evalRes.discountAmount,
+            subtotal: cleanSubtotal,
+            totalAfterDiscount: Math.max(
+              0,
+              Math.round((cleanSubtotal - evalRes.discountAmount) * 100) / 100
+            ),
+          },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      const denied = await requireAuth(request, db, env);
+      if (denied) return denied;
+
+      if (method === 'GET' && !p1) {
+        const res = await db
+          .prepare(`SELECT * FROM discount_codes ORDER BY created_at DESC`)
+          .all<Record<string, unknown>>();
+        return jsonResponse(
+          {
+            ok: true,
+            discountCodes: (res.results || []).map(mapDiscountCodeRow),
+          },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      if (method === 'POST' && !p1) {
+        const body = await readJsonBody(request);
+        const check = validateDiscountCodePayload({
+          code: body.code,
+          discountType: body.discountType,
+          discountValue: body.discountValue,
+          minOrderAmount: body.minOrderAmount,
+          maxDiscountAmount: body.maxDiscountAmount,
+          usageLimit: body.usageLimit,
+          startsAt: body.startsAt,
+          expiresAt: body.expiresAt,
+          branchId: body.branchId,
+          isActive: body.isActive,
+        });
+        if (!check.ok) {
+          return jsonResponse({ ok: false, error: check.error }, 400);
+        }
+        const data = check.data;
+        const dup = await db
+          .prepare(`SELECT id FROM discount_codes WHERE upper(code) = ? LIMIT 1`)
+          .bind(data.code)
+          .first<{ id?: string }>();
+        if (dup?.id) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: `كود الخصم "${data.code}" موجود بالفعل، يرجى اختيار كود آخر`,
+            },
+            409
+          );
+        }
+        if (data.branchId) {
+          const br = await db
+            .prepare(
+              `SELECT id FROM branches WHERE id = ? AND (menu_id IS NULL OR menu_id = '') LIMIT 1`
+            )
+            .bind(data.branchId)
+            .first<{ id?: string }>();
+          if (!br?.id) {
+            return jsonResponse({ ok: false, error: 'الفرع المختار غير موجود' }, 400);
+          }
+        }
+        const now = new Date().toISOString();
+        const id = `dc-${Date.now()}-${bytesToHex(crypto.getRandomValues(new Uint8Array(2)))}`;
+        try {
+          await db
+            .prepare(
+              `INSERT INTO discount_codes (
+                id, code, discount_type, discount_value, min_order_amount,
+                max_discount_amount, usage_limit, used_count,
+                starts_at, expires_at, branch_id, is_active, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              id,
+              data.code,
+              data.discountType,
+              data.discountValue,
+              data.minOrderAmount,
+              data.maxDiscountAmount,
+              data.usageLimit,
+              data.startsAt,
+              data.expiresAt,
+              data.branchId,
+              data.isActive ? 1 : 0,
+              now,
+              now
+            )
+            .run();
+        } catch (err: any) {
+          if (String(err?.message || '').toLowerCase().includes('unique')) {
+            return jsonResponse(
+              {
+                ok: false,
+                error: `كود الخصم "${data.code}" موجود بالفعل، يرجى اختيار كود آخر`,
+              },
+              409
+            );
+          }
+          throw err;
+        }
+        const created = await db
+          .prepare(`SELECT * FROM discount_codes WHERE id = ? LIMIT 1`)
+          .bind(id)
+          .first<Record<string, unknown>>();
+        return jsonResponse(
+          { ok: true, discountCode: created ? mapDiscountCodeRow(created) : null },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      if (method === 'PUT' && p1 && !p2) {
+        const existing = await db
+          .prepare(`SELECT id FROM discount_codes WHERE id = ? LIMIT 1`)
+          .bind(p1)
+          .first<{ id?: string }>();
+        if (!existing?.id) {
+          return jsonResponse({ ok: false, error: 'كود الخصم غير موجود' }, 404);
+        }
+        const body = await readJsonBody(request);
+        const check = validateDiscountCodePayload({
+          code: body.code,
+          discountType: body.discountType,
+          discountValue: body.discountValue,
+          minOrderAmount: body.minOrderAmount,
+          maxDiscountAmount: body.maxDiscountAmount,
+          usageLimit: body.usageLimit,
+          startsAt: body.startsAt,
+          expiresAt: body.expiresAt,
+          branchId: body.branchId,
+          isActive: body.isActive,
+        });
+        if (!check.ok) {
+          return jsonResponse({ ok: false, error: check.error }, 400);
+        }
+        const data = check.data;
+        const dup = await db
+          .prepare(`SELECT id FROM discount_codes WHERE upper(code) = ? AND id != ? LIMIT 1`)
+          .bind(data.code, p1)
+          .first<{ id?: string }>();
+        if (dup?.id) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: `كود الخصم "${data.code}" موجود بالفعل لكود آخر`,
+            },
+            409
+          );
+        }
+        if (data.branchId) {
+          const br = await db
+            .prepare(
+              `SELECT id FROM branches WHERE id = ? AND (menu_id IS NULL OR menu_id = '') LIMIT 1`
+            )
+            .bind(data.branchId)
+            .first<{ id?: string }>();
+          if (!br?.id) {
+            return jsonResponse({ ok: false, error: 'الفرع المختار غير موجود' }, 400);
+          }
+        }
+        try {
+          await db
+            .prepare(
+              `UPDATE discount_codes
+               SET code = ?, discount_type = ?, discount_value = ?, min_order_amount = ?,
+                   max_discount_amount = ?, usage_limit = ?, starts_at = ?, expires_at = ?,
+                   branch_id = ?, is_active = ?, updated_at = ?
+               WHERE id = ?`
+            )
+            .bind(
+              data.code,
+              data.discountType,
+              data.discountValue,
+              data.minOrderAmount,
+              data.maxDiscountAmount,
+              data.usageLimit,
+              data.startsAt,
+              data.expiresAt,
+              data.branchId,
+              data.isActive ? 1 : 0,
+              new Date().toISOString(),
+              p1
+            )
+            .run();
+        } catch (err: any) {
+          if (String(err?.message || '').toLowerCase().includes('unique')) {
+            return jsonResponse(
+              {
+                ok: false,
+                error: `كود الخصم "${data.code}" موجود بالفعل لكود آخر`,
+              },
+              409
+            );
+          }
+          throw err;
+        }
+        const updated = await db
+          .prepare(`SELECT * FROM discount_codes WHERE id = ? LIMIT 1`)
+          .bind(p1)
+          .first<Record<string, unknown>>();
+        return jsonResponse(
+          { ok: true, discountCode: updated ? mapDiscountCodeRow(updated) : null },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      if (method === 'PATCH' && p1 && p2 === 'toggle') {
+        const existing = await db
+          .prepare(`SELECT id, is_active FROM discount_codes WHERE id = ? LIMIT 1`)
+          .bind(p1)
+          .first<{ id?: string; is_active?: number }>();
+        if (!existing?.id) {
+          return jsonResponse({ ok: false, error: 'كود الخصم غير موجود' }, 404);
+        }
+        const body = await readJsonBody(request);
+        const nextActive =
+          typeof body.isActive === 'boolean'
+            ? body.isActive
+              ? 1
+              : 0
+            : Number(existing.is_active ?? 1) === 1
+            ? 0
+            : 1;
+        await db
+          .prepare(`UPDATE discount_codes SET is_active = ?, updated_at = ? WHERE id = ?`)
+          .bind(nextActive, new Date().toISOString(), p1)
+          .run();
+        const updated = await db
+          .prepare(`SELECT * FROM discount_codes WHERE id = ? LIMIT 1`)
+          .bind(p1)
+          .first<Record<string, unknown>>();
+        return jsonResponse(
+          { ok: true, discountCode: updated ? mapDiscountCodeRow(updated) : null },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      if (method === 'DELETE' && p1 && !p2) {
+        const res = await db
+          .prepare(`DELETE FROM discount_codes WHERE id = ?`)
+          .bind(p1)
+          .run();
+        if (Number(res.meta?.changes || 0) === 0) {
+          return jsonResponse({ ok: false, error: 'كود الخصم غير موجود' }, 404);
+        }
+        return jsonResponse({ ok: true }, 200, NO_STORE_HEADERS);
+      }
+    }
+
     // ── ORDERS ─────────────────────────────────────────────────
     if (p0 === 'orders') {
       if (method === 'POST' && !p1) {
@@ -2922,6 +3339,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         const orderType = body.orderType === 'pickup' ? 'pickup' : 'delivery';
         const requestedBranchId = String(body.branchId || '').trim();
         const requestedZoneId = String(body.deliveryZoneId || '').trim();
+        const requestedDiscountCode = normalizeDiscountCode(body.discountCode);
         const paymentMethod =
           body.paymentMethod === 'vodafone_cash' || body.paymentMethod === 'instapay'
             ? body.paymentMethod
@@ -3070,8 +3488,53 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
             lineTotal: Math.round(qty * price * 100) / 100,
           };
         });
-        const subtotal = items.reduce((sum: number, it: any) => sum + it.lineTotal, 0);
-        const total = Math.round((subtotal + serverDeliveryFee) * 100) / 100;
+        const subtotal =
+          Math.round(
+            items.reduce((sum: number, it: any) => sum + it.lineTotal, 0) * 100
+          ) / 100;
+
+        let resolvedDiscountCodeId = '';
+        let resolvedDiscountCode = '';
+        let resolvedDiscountAmount = 0;
+
+        if (requestedDiscountCode) {
+          const dcRow = await db
+            .prepare(`SELECT * FROM discount_codes WHERE upper(code) = ? LIMIT 1`)
+            .bind(requestedDiscountCode)
+            .first<Record<string, unknown>>();
+          if (!dcRow) {
+            return jsonResponse(
+              {
+                ok: false,
+                error:
+                  'كود الخصم المستخدم غير صحيح أو تم حذفه — يرجى إزالة الكود وإعادة المحاولة',
+              },
+              400
+            );
+          }
+          const dcRecord = mapDiscountCodeRow(dcRow);
+          const dcCheck = evaluateDiscountCode(dcRecord, {
+            subtotal,
+            branchId: resolvedBranchId,
+          });
+          if (!dcCheck.ok) {
+            return jsonResponse(
+              {
+                ok: false,
+                error: `تعذر إتمام الطلب: ${dcCheck.error}`,
+              },
+              400
+            );
+          }
+          resolvedDiscountCodeId = dcRecord.id;
+          resolvedDiscountCode = dcRecord.code;
+          resolvedDiscountAmount = dcCheck.discountAmount;
+        }
+
+        const total = Math.max(
+          0,
+          Math.round((subtotal - resolvedDiscountAmount + serverDeliveryFee) * 100) / 100
+        );
         const now = new Date().toISOString();
         const orderId = `ord-${Date.now()}-${bytesToHex(crypto.getRandomValues(new Uint8Array(2)))}`;
         const orderNumber = `ORD-${Date.now().toString().slice(-6)}`;
@@ -3091,6 +3554,9 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
           branchName: resolvedBranchName,
           deliveryZoneId: resolvedZoneId,
           deliveryZoneName: resolvedZoneName,
+          discountCodeId: resolvedDiscountCodeId,
+          discountCode: resolvedDiscountCode,
+          discountAmount: resolvedDiscountAmount,
           customerName: customerName.slice(0, 120),
           customerPhone: primaryPhoneCheck.value,
           secondaryPhone: secondaryPhoneCheck.value,
@@ -3119,11 +3585,12 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
               `INSERT INTO orders (
                 id, order_number, menu_id, short_code, restaurant_name,
                 branch_id, branch_name, delivery_zone_id, delivery_zone_name,
+                discount_code_id, discount_code, discount_amount,
                 customer_name, customer_phone, secondary_phone, whatsapp_number, landline,
                 customer_address, customer_latitude, customer_longitude, customer_maps_url,
                 order_type, payment_method, notes, subtotal, delivery_fee, total,
                 status, items_json, whatsapp_url, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             )
             .bind(
               order.id,
@@ -3135,6 +3602,9 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
               order.branchName,
               order.deliveryZoneId,
               order.deliveryZoneName,
+              order.discountCodeId,
+              order.discountCode,
+              order.discountAmount,
               order.customerName,
               order.customerPhone,
               order.secondaryPhone,
@@ -3168,6 +3638,45 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
           );
         });
         await db.batch(stmts);
+
+        if (order.discountCodeId) {
+          try {
+            const incRes = await db
+              .prepare(
+                `UPDATE discount_codes
+                 SET used_count = used_count + 1,
+                     updated_at = ?
+                 WHERE id = ?
+                   AND is_active = 1
+                   AND (usage_limit IS NULL OR used_count < usage_limit)`
+              )
+              .bind(new Date().toISOString(), order.discountCodeId)
+              .run();
+
+            if (Number(incRes.meta?.changes || 0) === 0) {
+              await db.batch([
+                db.prepare(`DELETE FROM order_items WHERE order_id = ?`).bind(order.id),
+                db.prepare(`DELETE FROM orders WHERE id = ?`).bind(order.id),
+              ]);
+              return jsonResponse(
+                {
+                  ok: false,
+                  error: 'تم استنفاد الحد الأقصى لاستخدام كود الخصم أو لم يعد صالحاً',
+                },
+                400
+              );
+            }
+          } catch (incErr) {
+            await db
+              .batch([
+                db.prepare(`DELETE FROM order_items WHERE order_id = ?`).bind(order.id),
+                db.prepare(`DELETE FROM orders WHERE id = ?`).bind(order.id),
+              ])
+              .catch(() => {});
+            throw incErr;
+          }
+        }
+
         return jsonResponse({ ok: true, order });
       }
 
@@ -3194,6 +3703,9 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
             branchName: String(row.branch_name || ''),
             deliveryZoneId: String(row.delivery_zone_id || ''),
             deliveryZoneName: String(row.delivery_zone_name || ''),
+            discountCodeId: String(row.discount_code_id || ''),
+            discountCode: String(row.discount_code || ''),
+            discountAmount: Number(row.discount_amount || 0),
             customerName: String(row.customer_name || ''),
             customerPhone: String(row.customer_phone || ''),
             secondaryPhone: String(row.secondary_phone || ''),

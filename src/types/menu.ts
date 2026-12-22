@@ -162,6 +162,15 @@ export interface MenuBranch {
   googleReviewsUrl?: string;
 }
 
+export interface ProductSize {
+  id: string;
+  name: string;
+  price: number;
+  isActive?: boolean;
+  isDefault?: boolean;
+  sortOrder?: number;
+}
+
 export interface MenuItem {
   id: string;
   nameAr: string;
@@ -178,6 +187,8 @@ export interface MenuItem {
   isOffer?: boolean;
   isAvailable?: boolean;
   isEnhanced?: boolean;
+  hasSizes?: boolean;
+  sizes?: ProductSize[];
 }
 
 export interface MenuCategory {
@@ -216,6 +227,8 @@ export type OrderPaymentMethod = 'cash' | 'vodafone_cash' | 'instapay';
 
 export interface OrderItemRecord {
   itemId: string;
+  sizeId?: string;
+  sizeName?: string;
   nameAr: string;
   nameEn: string;
   quantity: number;
@@ -252,6 +265,44 @@ export interface DeliveryZoneRecord {
   updatedAt?: string;
 }
 
+export type DiscountType = 'percent' | 'fixed';
+
+export type DiscountCodeStatus =
+  | 'active'
+  | 'inactive'
+  | 'expired'
+  | 'exhausted'
+  | 'scheduled';
+
+export interface DiscountCodeRecord {
+  id: string;
+  code: string;
+  discountType: DiscountType;
+  discountValue: number;
+  minOrderAmount: number | null;
+  maxDiscountAmount: number | null;
+  usageLimit: number | null;
+  usedCount: number;
+  startsAt: string | null;
+  expiresAt: string | null;
+  branchId: string | null;
+  isActive: boolean;
+  status?: DiscountCodeStatus;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface AppliedDiscountInfo {
+  id: string;
+  code: string;
+  discountType: DiscountType;
+  discountValue: number;
+  minOrderAmount: number | null;
+  maxDiscountAmount: number | null;
+  branchId: string | null;
+  discountAmount: number;
+}
+
 export interface MenuOrder {
   id: string;
   orderNumber: string;
@@ -262,6 +313,9 @@ export interface MenuOrder {
   branchName?: string;
   deliveryZoneId?: string;
   deliveryZoneName?: string;
+  discountCodeId?: string;
+  discountCode?: string;
+  discountAmount?: number;
   customerName: string;
   customerPhone: string;
   secondaryPhone?: string;

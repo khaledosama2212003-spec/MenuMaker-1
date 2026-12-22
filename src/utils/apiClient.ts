@@ -1,6 +1,9 @@
 import {
+  AppliedDiscountInfo,
   BranchRecord,
   DeliveryZoneRecord,
+  DiscountCodeRecord,
+  DiscountType,
   MenuAnalyticsSummary,
   MenuData,
   MenuOrder,
@@ -584,6 +587,7 @@ export async function apiSubmitOrder(payload: {
   restaurantName: string;
   branchId?: string;
   deliveryZoneId?: string;
+  discountCode?: string;
   customerName: string;
   customerPhone: string;
   secondaryPhone?: string;
@@ -881,5 +885,157 @@ export async function apiUpdateOrderStatus(
     return false;
   }
 }
+
+export async function apiValidateDiscountCode(params: {
+  code: string;
+  subtotal: number;
+  branchId?: string;
+}): Promise<{
+  ok: boolean;
+  applied?: AppliedDiscountInfo;
+  reason?: string;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/discount-codes/validate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok || !data?.discountCode) {
+      return {
+        ok: false,
+        reason: data?.reason,
+        error: data?.error || 'كود الخصم غير صالح',
+      };
+    }
+    return {
+      ok: true,
+      applied: {
+        id: String(data.discountCode.id || ''),
+        code: String(data.discountCode.code || ''),
+        discountType: data.discountCode.discountType === 'fixed' ? 'fixed' : 'percent',
+        discountValue: Number(data.discountCode.discountValue || 0),
+        minOrderAmount:
+          data.discountCode.minOrderAmount !== null &&
+          data.discountCode.minOrderAmount !== undefined
+            ? Number(data.discountCode.minOrderAmount)
+            : null,
+        maxDiscountAmount:
+          data.discountCode.maxDiscountAmount !== null &&
+          data.discountCode.maxDiscountAmount !== undefined
+            ? Number(data.discountCode.maxDiscountAmount)
+            : null,
+        branchId: data.discountCode.branchId ? String(data.discountCode.branchId) : null,
+        discountAmount: Number(data.discountAmount || 0),
+      },
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'تعذر الاتصال بالخادم للتحقق من الكود' };
+  }
+}
+
+export async function apiFetchDiscountCodes(): Promise<DiscountCodeRecord[]> {
+  try {
+    const res = await fetch(`/api/discount-codes?_t=${Date.now()}`, {
+      cache: 'no-store',
+      credentials: 'include',
+      headers: getAdminAuthHeaders(),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.discountCodes)
+      ? (data.discountCodes as DiscountCodeRecord[])
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function apiSaveDiscountCode(input: {
+  id?: string;
+  code: string;
+  discountType: DiscountType;
+  discountValue: number;
+  minOrderAmount: number | null;
+  maxDiscountAmount: number | null;
+  usageLimit: number | null;
+  startsAt: string | null;
+  expiresAt: string | null;
+  branchId: string | null;
+  isActive: boolean;
+}): Promise<{ ok: boolean; discountCode?: DiscountCodeRecord; error?: string }> {
+  try {
+    const isEdit = Boolean(input.id);
+    const res = await fetch(
+      isEdit
+        ? `/api/discount-codes/${encodeURIComponent(input.id!)}`
+        : '/api/discount-codes',
+      {
+        method: isEdit ? 'PUT' : 'POST',
+        credentials: 'include',
+        headers: getAdminAuthHeaders({
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        }),
+        body: JSON.stringify(input),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error || 'تعذر حفظ كود الخصم' };
+    }
+    return { ok: true, discountCode: data.discountCode as DiscountCodeRecord };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطأ في الاتصال بالخادم' };
+  }
+}
+
+export async function apiToggleDiscountCode(
+  id: string,
+  isActive?: boolean
+): Promise<{ ok: boolean; discountCode?: DiscountCodeRecord; error?: string }> {
+  try {
+    const res = await fetch(`/api/discount-codes/${encodeURIComponent(id)}/toggle`, {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: getAdminAuthHeaders({
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      }),
+      body: JSON.stringify({ isActive }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error || 'تعذر تحديث حالة كود الخصم' };
+    }
+    return { ok: true, discountCode: data.discountCode as DiscountCodeRecord };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطأ في الاتصال بالخادم' };
+  }
+}
+
+export async function apiDeleteDiscountCode(
+  id: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await fetch(`/api/discount-codes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: getAdminAuthHeaders({
+        'X-Requested-With': 'XMLHttpRequest',
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error || 'تعذر حذف كود الخصم' };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطأ في الاتصال بالخادم' };
+  }
+}
+
 
 

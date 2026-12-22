@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS products (
   is_offer INTEGER DEFAULT 0,
   is_available INTEGER DEFAULT 1,
   is_enhanced INTEGER DEFAULT 0,
+  has_sizes INTEGER NOT NULL DEFAULT 0,
   sort_order INTEGER DEFAULT 0,
   created_at TEXT DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -130,10 +131,24 @@ CREATE TABLE IF NOT EXISTS menu_items (
   is_offer INTEGER DEFAULT 0,
   is_available INTEGER DEFAULT 1,
   is_enhanced INTEGER DEFAULT 0,
+  has_sizes INTEGER NOT NULL DEFAULT 0,
   sort_order INTEGER DEFAULT 0,
   created_at TEXT DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS product_sizes (
+  id TEXT PRIMARY KEY,
+  product_id TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  price REAL NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER DEFAULT 0,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS branches (
@@ -229,6 +244,23 @@ CREATE TABLE IF NOT EXISTS admin_credentials (
   updated_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS discount_codes (
+  id TEXT PRIMARY KEY,
+  code TEXT UNIQUE NOT NULL,
+  discount_type TEXT NOT NULL DEFAULT 'percent',
+  discount_value REAL NOT NULL DEFAULT 0,
+  min_order_amount REAL,
+  max_discount_amount REAL,
+  usage_limit INTEGER,
+  used_count INTEGER NOT NULL DEFAULT 0,
+  starts_at TEXT,
+  expires_at TEXT,
+  branch_id TEXT,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS orders (
   id TEXT PRIMARY KEY,
   order_number TEXT NOT NULL,
@@ -239,6 +271,9 @@ CREATE TABLE IF NOT EXISTS orders (
   branch_name TEXT DEFAULT '',
   delivery_zone_id TEXT DEFAULT '',
   delivery_zone_name TEXT DEFAULT '',
+  discount_code_id TEXT DEFAULT '',
+  discount_code TEXT DEFAULT '',
+  discount_amount REAL NOT NULL DEFAULT 0,
   customer_name TEXT NOT NULL,
   customer_phone TEXT NOT NULL,
   secondary_phone TEXT DEFAULT '',
@@ -265,6 +300,8 @@ CREATE TABLE IF NOT EXISTS order_items (
   id TEXT PRIMARY KEY,
   order_id TEXT NOT NULL,
   item_id TEXT NOT NULL DEFAULT '',
+  size_id TEXT DEFAULT '',
+  size_name TEXT DEFAULT '',
   name_ar TEXT NOT NULL DEFAULT '',
   name_en TEXT NOT NULL DEFAULT '',
   quantity INTEGER NOT NULL DEFAULT 1,
@@ -297,12 +334,19 @@ CREATE INDEX IF NOT EXISTS idx_branches_menu_id ON branches(menu_id);
 CREATE INDEX IF NOT EXISTS idx_branches_active ON branches(is_active);
 CREATE INDEX IF NOT EXISTS idx_delivery_zones_branch_id ON delivery_zones(branch_id);
 CREATE INDEX IF NOT EXISTS idx_delivery_zones_active ON delivery_zones(is_active);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_discount_codes_code ON discount_codes(code);
+CREATE INDEX IF NOT EXISTS idx_discount_codes_branch_id ON discount_codes(branch_id);
+CREATE INDEX IF NOT EXISTS idx_discount_codes_active ON discount_codes(is_active);
 CREATE INDEX IF NOT EXISTS idx_images_menu_id ON images(menu_id);
 CREATE INDEX IF NOT EXISTS idx_images_public_id ON images(public_id);
 CREATE INDEX IF NOT EXISTS idx_orders_menu_id ON orders(menu_id);
 CREATE INDEX IF NOT EXISTS idx_orders_branch_id ON orders(branch_id);
 CREATE INDEX IF NOT EXISTS idx_orders_delivery_zone_id ON orders(delivery_zone_id);
+CREATE INDEX IF NOT EXISTS idx_orders_discount_code_id ON orders(discount_code_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at);
 CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_order_items_item_id ON order_items(item_id);
+CREATE INDEX IF NOT EXISTS idx_order_items_size_id ON order_items(size_id);
+CREATE INDEX IF NOT EXISTS idx_product_sizes_product_id ON product_sizes(product_id);
+CREATE INDEX IF NOT EXISTS idx_product_sizes_active ON product_sizes(is_active);

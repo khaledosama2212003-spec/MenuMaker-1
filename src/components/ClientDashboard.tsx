@@ -26,6 +26,7 @@ import {
   RotateCcw,
   Search,
   ShoppingBag,
+  Tag,
   Trash2,
   Truck,
   UserCheck,
@@ -72,6 +73,7 @@ import { LanguageSwitch } from './LanguageSwitch';
 import { CustomerMenuView } from './CustomerMenuView';
 import { SelectivePartColorsEditor } from './SelectivePartColorsEditor';
 import { AdminBranchesZonesPanel } from './AdminBranchesZonesPanel';
+import { AdminDiscountCodesPanel } from './AdminDiscountCodesPanel';
 
 interface ClientDashboardProps {
   clients: MenuData[];
@@ -109,7 +111,13 @@ interface ClientDashboardProps {
   onLockOwner: () => void;
 }
 
-type DashboardTab = 'clients' | 'branches' | 'zones' | 'orders' | 'themes';
+type DashboardTab =
+  | 'clients'
+  | 'branches'
+  | 'zones'
+  | 'discounts'
+  | 'orders'
+  | 'themes';
 
 const ORDER_STATUS_META: Record<
   OrderStatus,
@@ -319,6 +327,7 @@ export function ClientDashboard({
         (o.secondaryPhone || '').toLowerCase().includes(q) ||
         (o.whatsappNumber || '').toLowerCase().includes(q) ||
         (o.landline || '').toLowerCase().includes(q) ||
+        (o.discountCode || '').toLowerCase().includes(q) ||
         o.restaurantName.toLowerCase().includes(q)
       );
     });
@@ -568,6 +577,18 @@ export function ClientDashboard({
           >
             <Navigation className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
             <span>{isRtl ? 'مناطق التوصيل' : 'Delivery Zones'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('discounts')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              activeTab === 'discounts'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Tag className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+            <span>{isRtl ? 'أكواد الخصم' : 'Discount Codes'}</span>
           </button>
           <button
             type="button"
@@ -2002,18 +2023,35 @@ export function ClientDashboard({
 
                         <div className="space-y-1 md:text-end">
                           <span className="font-bold text-slate-500 block">
-                            {isRtl ? 'الإجمالي' : 'Total'}
+                            {isRtl ? 'ملخص الحساب' : 'Payment Summary'}
                           </span>
-                          <p className="text-lg font-extrabold text-emerald-700 tabular-nums">
-                            {order.total} {isRtl ? 'جنيه' : 'EGP'}
-                          </p>
-                          {order.deliveryFee > 0 && (
-                            <p className="text-[11px] text-slate-500 tabular-nums">
-                              {isRtl
-                                ? `شامل توصيل ${order.deliveryFee} ج`
-                                : `Includes ${order.deliveryFee} EGP delivery`}
+                          <div className="space-y-0.5 text-[11px] text-slate-600 tabular-nums">
+                            <p>
+                              {isRtl ? 'مجموع الأصناف:' : 'Items Subtotal:'}{' '}
+                              <span className="font-bold text-slate-800">
+                                {order.subtotal} {isRtl ? 'ج' : 'EGP'}
+                              </span>
                             </p>
-                          )}
+                            {(order.discountCode || (order.discountAmount ?? 0) > 0) && (
+                              <p className="text-emerald-700 font-bold">
+                                {isRtl ? 'خصم' : 'Discount'}
+                                {order.discountCode ? ` (${order.discountCode})` : ''}: -
+                                {order.discountAmount ?? 0} {isRtl ? 'ج' : 'EGP'}
+                              </p>
+                            )}
+                            {(order.deliveryFee > 0 || order.orderType === 'delivery') && (
+                              <p>
+                                {isRtl ? 'التوصيل:' : 'Delivery:'}{' '}
+                                <span className="font-bold text-slate-800">
+                                  {order.deliveryFee} {isRtl ? 'ج' : 'EGP'}
+                                </span>
+                              </p>
+                            )}
+                          </div>
+                          <p className="text-base sm:text-lg font-extrabold text-emerald-700 tabular-nums pt-0.5">
+                            {isRtl ? 'الإجمالي النهائي:' : 'Final Total:'} {order.total}{' '}
+                            {isRtl ? 'جنيه' : 'EGP'}
+                          </p>
                         </div>
                       </div>
 
@@ -2066,6 +2104,9 @@ export function ClientDashboard({
             onSwitchToBranches={() => setActiveTab('branches')}
           />
         )}
+
+        {/* TAB: DISCOUNT CODES */}
+        {activeTab === 'discounts' && <AdminDiscountCodesPanel lang={lang} />}
       </div>
 
       {/* Printable Order Receipt Modal */}
@@ -2169,17 +2210,36 @@ export function ClientDashboard({
               ))}
             </div>
 
-            {printingOrder.deliveryFee > 0 && (
-              <div className="flex items-center justify-between text-xs font-bold text-slate-600">
-                <span>{isRtl ? 'رسوم التوصيل' : 'Delivery Fee'}</span>
+            <div className="space-y-1 text-xs">
+              <div className="flex items-center justify-between font-bold text-slate-600">
+                <span>{isRtl ? 'مجموع الأصناف' : 'Items Subtotal'}</span>
                 <span className="tabular-nums">
-                  {printingOrder.deliveryFee} {isRtl ? 'جنيه' : 'EGP'}
+                  {printingOrder.subtotal} {isRtl ? 'جنيه' : 'EGP'}
                 </span>
               </div>
-            )}
+              {(printingOrder.discountCode || (printingOrder.discountAmount ?? 0) > 0) && (
+                <div className="flex items-center justify-between font-bold text-emerald-700">
+                  <span>
+                    {isRtl ? 'كود الخصم' : 'Discount'}
+                    {printingOrder.discountCode ? ` (${printingOrder.discountCode})` : ''}
+                  </span>
+                  <span className="tabular-nums">
+                    -{printingOrder.discountAmount ?? 0} {isRtl ? 'جنيه' : 'EGP'}
+                  </span>
+                </div>
+              )}
+              {printingOrder.deliveryFee > 0 && (
+                <div className="flex items-center justify-between font-bold text-slate-600">
+                  <span>{isRtl ? 'سعر التوصيل' : 'Delivery Fee'}</span>
+                  <span className="tabular-nums">
+                    {printingOrder.deliveryFee} {isRtl ? 'جنيه' : 'EGP'}
+                  </span>
+                </div>
+              )}
+            </div>
 
-            <div className="flex items-center justify-between text-sm font-extrabold text-slate-900">
-              <span>{isRtl ? 'الإجمالي الكلي' : 'Grand Total'}</span>
+            <div className="flex items-center justify-between text-sm font-extrabold text-slate-900 border-t border-slate-200 pt-2">
+              <span>{isRtl ? 'الإجمالي النهائي' : 'Final Total'}</span>
               <span className="tabular-nums">
                 {printingOrder.total} {isRtl ? 'جنيه' : 'EGP'}
               </span>

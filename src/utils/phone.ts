@@ -1,10 +1,15 @@
 import { Language } from '../types/menu';
 export {
   buildEgyptWhatsAppUrlFromMobile,
+  computeDiscountCodeStatus,
+  evaluateDiscountCode,
   extractCoordsFromGoogleMapsUrl,
+  generateRandomDiscountCode,
+  normalizeDiscountCode,
   sanitizeEgyptianLandlineInput,
   sanitizeEgyptianMobileInput,
   toEnglishDigits,
+  validateDiscountCodePayload,
   validateEgyptCustomerCoordinates,
   validateEgyptianLandline,
   validateEgyptianMobile,

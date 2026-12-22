@@ -20,17 +20,21 @@ import { setCloudflareEnv, setD1Database, type CloudflareEnv } from './d1.js';
 import {
   dbCreateBranch,
   dbCreateDeliveryZone,
+  dbCreateDiscountCode,
   dbCreateOrder,
   dbDeleteBranch,
   dbDeleteDeliveryZone,
+  dbDeleteDiscountCode,
   dbDeleteMedia,
   dbGetAllTemplateSettings,
+  dbGetDiscountCodeByCode,
   dbGetHealth,
   dbGetMenuAnalytics,
   dbGetMenuByShortCode,
   dbGetPublicDeliveryOptions,
   dbListBranches,
   dbListDeliveryZones,
+  dbListDiscountCodes,
   dbListMenus,
   dbListOrders,
   dbPermanentDeleteMenu,
@@ -39,10 +43,12 @@ import {
   dbSaveTemplateSettings,
   dbToggleBranch,
   dbToggleDeliveryZone,
+  dbToggleDiscountCode,
   dbTrackMenuAnalyticsEvent,
   dbTrashMenus,
   dbUpdateBranch,
   dbUpdateDeliveryZone,
+  dbUpdateDiscountCode,
   dbUpdateMenuStatus,
   dbUpdateOrderStatus,
   dbUpsertMenu,
@@ -58,7 +64,10 @@ import {
   type R2Bucket,
 } from './r2.js';
 import {
+  evaluateDiscountCode,
   extractCoordsFromGoogleMapsUrl,
+  normalizeDiscountCode,
+  validateDiscountCodePayload,
   validateEgyptCustomerCoordinates,
   validateEgyptianLandline,
   validateEgyptianMobile,
@@ -861,6 +870,196 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
     }
   });
 
+  // Discount Codes (Public validation + Admin CRUD)
+  router.post('/discount-codes/validate', async (req, res) => {
+    setNoStoreHeaders(res);
+    try {
+      const code = normalizeDiscountCode(req.body?.code);
+      if (!code) {
+        return res.status(400).json({ ok: false, error: 'يرجى إدخال كود الخصم' });
+      }
+      const subtotalNum = Number(req.body?.subtotal ?? 0);
+      if (!Number.isFinite(subtotalNum) || subtotalNum < 0) {
+        return res.status(400).json({ ok: false, error: 'مجموع الطلب غير صالح' });
+      }
+      const branchId = String(req.body?.branchId || '').trim();
+
+      const dc = await dbGetDiscountCodeByCode(code);
+      if (!dc) {
+        return res.status(400).json({
+          ok: false,
+          reason: 'not_found',
+          error: 'كود الخصم غير صحيح أو غير موجود',
+        });
+      }
+
+      const evalRes = evaluateDiscountCode(dc, {
+        subtotal: subtotalNum,
+        branchId,
+      });
+      if (!evalRes.ok) {
+        return res.status(400).json({
+          ok: false,
+          reason: evalRes.reason,
+          error: evalRes.error,
+        });
+      }
+
+      const cleanSubtotal = Math.max(0, Math.round(subtotalNum * 100) / 100);
+      return res.json({
+        ok: true,
+        discountCode: {
+          id: dc.id,
+          code: dc.code,
+          discountType: dc.discountType,
+          discountValue: dc.discountValue,
+          minOrderAmount: dc.minOrderAmount,
+          maxDiscountAmount: dc.maxDiscountAmount,
+          branchId: dc.branchId,
+        },
+        discountAmount: evalRes.discountAmount,
+        subtotal: cleanSubtotal,
+        totalAfterDiscount: Math.max(
+          0,
+          Math.round((cleanSubtotal - evalRes.discountAmount) * 100) / 100
+        ),
+      });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'تعذر التحقق من كود الخصم',
+      });
+    }
+  });
+
+  router.get('/discount-codes', requireAdminAuth, async (_req, res) => {
+    setNoStoreHeaders(res);
+    try {
+      const discountCodes = await dbListDiscountCodes();
+      return res.json({ ok: true, discountCodes });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'تعذر تحميل أكواد الخصم',
+      });
+    }
+  });
+
+  router.post('/discount-codes', requireAdminAuth, async (req, res) => {
+    try {
+      const check = validateDiscountCodePayload({
+        code: req.body?.code,
+        discountType: req.body?.discountType,
+        discountValue: req.body?.discountValue,
+        minOrderAmount: req.body?.minOrderAmount,
+        maxDiscountAmount: req.body?.maxDiscountAmount,
+        usageLimit: req.body?.usageLimit,
+        startsAt: req.body?.startsAt,
+        expiresAt: req.body?.expiresAt,
+        branchId: req.body?.branchId,
+        isActive: req.body?.isActive,
+      });
+      if (!check.ok) {
+        return res.status(400).json({ ok: false, error: check.error });
+      }
+      const result = await dbCreateDiscountCode(check.data);
+      if ('duplicate' in result && result.duplicate) {
+        return res.status(409).json({ ok: false, error: result.error });
+      }
+      if ('error' in result && result.error) {
+        return res.status(400).json({ ok: false, error: result.error });
+      }
+      return res.json({ ok: true, discountCode: result.discountCode });
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.toLowerCase().includes('unique')) {
+        return res.status(409).json({
+          ok: false,
+          error: 'كود الخصم موجود بالفعل، يرجى اختيار كود آخر',
+        });
+      }
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: msg || 'تعذر إنشاء كود الخصم',
+      });
+    }
+  });
+
+  router.put('/discount-codes/:id', requireAdminAuth, async (req, res) => {
+    try {
+      const check = validateDiscountCodePayload({
+        code: req.body?.code,
+        discountType: req.body?.discountType,
+        discountValue: req.body?.discountValue,
+        minOrderAmount: req.body?.minOrderAmount,
+        maxDiscountAmount: req.body?.maxDiscountAmount,
+        usageLimit: req.body?.usageLimit,
+        startsAt: req.body?.startsAt,
+        expiresAt: req.body?.expiresAt,
+        branchId: req.body?.branchId,
+        isActive: req.body?.isActive,
+      });
+      if (!check.ok) {
+        return res.status(400).json({ ok: false, error: check.error });
+      }
+      const result = await dbUpdateDiscountCode(req.params.id, check.data);
+      if ('notFound' in result && result.notFound) {
+        return res.status(404).json({ ok: false, error: 'كود الخصم غير موجود' });
+      }
+      if ('duplicate' in result && result.duplicate) {
+        return res.status(409).json({ ok: false, error: result.error });
+      }
+      if ('error' in result && result.error) {
+        return res.status(400).json({ ok: false, error: result.error });
+      }
+      return res.json({ ok: true, discountCode: result.discountCode });
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.toLowerCase().includes('unique')) {
+        return res.status(409).json({
+          ok: false,
+          error: 'كود الخصم موجود بالفعل، يرجى اختيار كود آخر',
+        });
+      }
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: msg || 'تعذر تعديل كود الخصم',
+      });
+    }
+  });
+
+  router.patch('/discount-codes/:id/toggle', requireAdminAuth, async (req, res) => {
+    try {
+      const isActive =
+        typeof req.body?.isActive === 'boolean' ? req.body.isActive : undefined;
+      const discountCode = await dbToggleDiscountCode(req.params.id, isActive);
+      if (!discountCode) {
+        return res.status(404).json({ ok: false, error: 'كود الخصم غير موجود' });
+      }
+      return res.json({ ok: true, discountCode });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'تعذر تغيير حالة كود الخصم',
+      });
+    }
+  });
+
+  router.delete('/discount-codes/:id', requireAdminAuth, async (req, res) => {
+    try {
+      const deleted = await dbDeleteDiscountCode(req.params.id);
+      if (!deleted) {
+        return res.status(404).json({ ok: false, error: 'كود الخصم غير موجود' });
+      }
+      return res.json({ ok: true });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'تعذر حذف كود الخصم',
+      });
+    }
+  });
+
   // WhatsApp Customer Orders + Owner Order Management
   router.post('/orders', async (req, res) => {
     try {
@@ -872,6 +1071,7 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
       const orderType = req.body?.orderType === 'pickup' ? 'pickup' : 'delivery';
       const requestedBranchId = String(req.body?.branchId || '').trim();
       const requestedZoneId = String(req.body?.deliveryZoneId || '').trim();
+      const requestedDiscountCode = normalizeDiscountCode(req.body?.discountCode);
       const paymentMethod =
         req.body?.paymentMethod === 'vodafone_cash' ||
         req.body?.paymentMethod === 'instapay'
@@ -957,6 +1157,8 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
         const price = Math.max(0, Number(it?.unitPrice || 0));
         return {
           itemId: String(it?.itemId || ''),
+          sizeId: String(it?.sizeId || ''),
+          sizeName: String(it?.sizeName || ''),
           nameAr: String(it?.nameAr || ''),
           nameEn: String(it?.nameEn || ''),
           quantity: qty,
@@ -966,9 +1168,42 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
         };
       });
 
-      const subtotal = items.reduce((sum: number, it: any) => sum + it.lineTotal, 0);
+      const subtotal = Math.round(
+        items.reduce((sum: number, it: any) => sum + it.lineTotal, 0) * 100
+      ) / 100;
       const deliveryFee = resolvedDelivery.deliveryFee;
-      const total = Math.round((subtotal + deliveryFee) * 100) / 100;
+
+      // Never trust browser discount amounts: re-evaluate strictly on server from discount_codes table
+      let resolvedDiscountCodeId = '';
+      let resolvedDiscountCode = '';
+      let resolvedDiscountAmount = 0;
+      if (requestedDiscountCode) {
+        const dcRecord = await dbGetDiscountCodeByCode(requestedDiscountCode);
+        if (!dcRecord) {
+          return res.status(400).json({
+            ok: false,
+            error: 'كود الخصم المستخدم غير صحيح أو تم حذفه — يرجى إزالة الكود وإعادة المحاولة',
+          });
+        }
+        const dcCheck = evaluateDiscountCode(dcRecord, {
+          subtotal,
+          branchId: resolvedDelivery.branchId,
+        });
+        if (!dcCheck.ok) {
+          return res.status(400).json({
+            ok: false,
+            error: `تعذر إتمام الطلب: ${dcCheck.error}`,
+          });
+        }
+        resolvedDiscountCodeId = dcRecord.id;
+        resolvedDiscountCode = dcRecord.code;
+        resolvedDiscountAmount = dcCheck.discountAmount;
+      }
+
+      const total = Math.max(
+        0,
+        Math.round((subtotal - resolvedDiscountAmount + deliveryFee) * 100) / 100
+      );
       const now = new Date().toISOString();
       const orderNumber = `ORD-${Date.now().toString().slice(-6)}`;
       const safeWaUrl =
@@ -987,6 +1222,9 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
         branchName: resolvedDelivery.branchName,
         deliveryZoneId: resolvedDelivery.deliveryZoneId,
         deliveryZoneName: resolvedDelivery.deliveryZoneName,
+        discountCodeId: resolvedDiscountCodeId,
+        discountCode: resolvedDiscountCode,
+        discountAmount: resolvedDiscountAmount,
         customerName: customerName.slice(0, 120),
         customerPhone: primaryPhoneCheck.value,
         secondaryPhone: secondaryPhoneCheck.value,
@@ -1011,7 +1249,11 @@ export function createApiRouter(boundEnv?: CloudflareEnv) {
 
       return res.json({ ok: true, order });
     } catch (err: any) {
-      return res.status(500).json({
+      const status =
+        typeof err?.statusCode === 'number'
+          ? err.statusCode
+          : getErrorStatus(err);
+      return res.status(status).json({
         ok: false,
         error: err?.message || 'Failed to save order',
       });

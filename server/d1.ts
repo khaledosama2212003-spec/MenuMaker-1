@@ -1,4 +1,9 @@
 import crypto from 'crypto';
+import {
+  computeDiscountCodeStatus,
+  normalizeDiscountCode,
+  type DiscountCodeRuleRecord,
+} from './validation.js';
 
 // Minimal Cloudflare D1 runtime interfaces (zero external dependencies)
 export interface D1Meta {
@@ -313,6 +318,22 @@ export const D1_SCHEMA_STATEMENTS = [
     value TEXT NOT NULL DEFAULT '',
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
   )`,
+  `CREATE TABLE IF NOT EXISTS discount_codes (
+    id TEXT PRIMARY KEY,
+    code TEXT UNIQUE NOT NULL,
+    discount_type TEXT NOT NULL DEFAULT 'percent',
+    discount_value REAL NOT NULL DEFAULT 0,
+    min_order_amount REAL,
+    max_discount_amount REAL,
+    usage_limit INTEGER,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    starts_at TEXT,
+    expires_at TEXT,
+    branch_id TEXT,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
   `CREATE TABLE IF NOT EXISTS orders (
     id TEXT PRIMARY KEY,
     order_number TEXT NOT NULL,
@@ -323,6 +344,9 @@ export const D1_SCHEMA_STATEMENTS = [
     branch_name TEXT DEFAULT '',
     delivery_zone_id TEXT DEFAULT '',
     delivery_zone_name TEXT DEFAULT '',
+    discount_code_id TEXT DEFAULT '',
+    discount_code TEXT DEFAULT '',
+    discount_amount REAL NOT NULL DEFAULT 0,
     customer_name TEXT NOT NULL,
     customer_phone TEXT NOT NULL,
     secondary_phone TEXT DEFAULT '',
@@ -348,6 +372,8 @@ export const D1_SCHEMA_STATEMENTS = [
     id TEXT PRIMARY KEY,
     order_id TEXT NOT NULL,
     item_id TEXT NOT NULL DEFAULT '',
+    size_id TEXT DEFAULT '',
+    size_name TEXT DEFAULT '',
     name_ar TEXT NOT NULL DEFAULT '',
     name_en TEXT NOT NULL DEFAULT '',
     quantity INTEGER NOT NULL DEFAULT 1,
@@ -355,7 +381,7 @@ export const D1_SCHEMA_STATEMENTS = [
     notes TEXT DEFAULT '',
     line_total REAL NOT NULL DEFAULT 0,
     FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE
-  )`,
+  )`,StartLine:371,TargetContent:
 ];
 
 export const D1_INDEX_STATEMENTS = [
@@ -381,11 +407,15 @@ export const D1_INDEX_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_branches_active ON branches(is_active)`,
   `CREATE INDEX IF NOT EXISTS idx_delivery_zones_branch_id ON delivery_zones(branch_id)`,
   `CREATE INDEX IF NOT EXISTS idx_delivery_zones_active ON delivery_zones(is_active)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_discount_codes_code ON discount_codes(code)`,
+  `CREATE INDEX IF NOT EXISTS idx_discount_codes_branch_id ON discount_codes(branch_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_discount_codes_active ON discount_codes(is_active)`,
   `CREATE INDEX IF NOT EXISTS idx_images_menu_id ON images(menu_id)`,
   `CREATE INDEX IF NOT EXISTS idx_images_public_id ON images(public_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_menu_id ON orders(menu_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_branch_id ON orders(branch_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_delivery_zone_id ON orders(delivery_zone_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_discount_code_id ON orders(discount_code_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items(order_id)`,
@@ -586,6 +616,21 @@ const D1_COLUMN_MIGRATIONS: Record<string, Array<{ name: string; alterSql: strin
     { name: 'value', alterSql: `ALTER TABLE admin_credentials ADD COLUMN value TEXT NOT NULL DEFAULT ''` },
     { name: 'updated_at', alterSql: `ALTER TABLE admin_credentials ADD COLUMN updated_at TEXT DEFAULT ''` },
   ],
+  discount_codes: [
+    { name: 'code', alterSql: `ALTER TABLE discount_codes ADD COLUMN code TEXT NOT NULL DEFAULT ''` },
+    { name: 'discount_type', alterSql: `ALTER TABLE discount_codes ADD COLUMN discount_type TEXT NOT NULL DEFAULT 'percent'` },
+    { name: 'discount_value', alterSql: `ALTER TABLE discount_codes ADD COLUMN discount_value REAL NOT NULL DEFAULT 0` },
+    { name: 'min_order_amount', alterSql: `ALTER TABLE discount_codes ADD COLUMN min_order_amount REAL` },
+    { name: 'max_discount_amount', alterSql: `ALTER TABLE discount_codes ADD COLUMN max_discount_amount REAL` },
+    { name: 'usage_limit', alterSql: `ALTER TABLE discount_codes ADD COLUMN usage_limit INTEGER` },
+    { name: 'used_count', alterSql: `ALTER TABLE discount_codes ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0` },
+    { name: 'starts_at', alterSql: `ALTER TABLE discount_codes ADD COLUMN starts_at TEXT` },
+    { name: 'expires_at', alterSql: `ALTER TABLE discount_codes ADD COLUMN expires_at TEXT` },
+    { name: 'branch_id', alterSql: `ALTER TABLE discount_codes ADD COLUMN branch_id TEXT` },
+    { name: 'is_active', alterSql: `ALTER TABLE discount_codes ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1` },
+    { name: 'created_at', alterSql: `ALTER TABLE discount_codes ADD COLUMN created_at TEXT DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE discount_codes ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
   orders: [
     { name: 'order_number', alterSql: `ALTER TABLE orders ADD COLUMN order_number TEXT NOT NULL DEFAULT ''` },
     { name: 'menu_id', alterSql: `ALTER TABLE orders ADD COLUMN menu_id TEXT NOT NULL DEFAULT ''` },
@@ -595,6 +640,9 @@ const D1_COLUMN_MIGRATIONS: Record<string, Array<{ name: string; alterSql: strin
     { name: 'branch_name', alterSql: `ALTER TABLE orders ADD COLUMN branch_name TEXT DEFAULT ''` },
     { name: 'delivery_zone_id', alterSql: `ALTER TABLE orders ADD COLUMN delivery_zone_id TEXT DEFAULT ''` },
     { name: 'delivery_zone_name', alterSql: `ALTER TABLE orders ADD COLUMN delivery_zone_name TEXT DEFAULT ''` },
+    { name: 'discount_code_id', alterSql: `ALTER TABLE orders ADD COLUMN discount_code_id TEXT DEFAULT ''` },
+    { name: 'discount_code', alterSql: `ALTER TABLE orders ADD COLUMN discount_code TEXT DEFAULT ''` },
+    { name: 'discount_amount', alterSql: `ALTER TABLE orders ADD COLUMN discount_amount REAL NOT NULL DEFAULT 0` },
     { name: 'customer_name', alterSql: `ALTER TABLE orders ADD COLUMN customer_name TEXT NOT NULL DEFAULT ''` },
     { name: 'customer_phone', alterSql: `ALTER TABLE orders ADD COLUMN customer_phone TEXT NOT NULL DEFAULT ''` },
     { name: 'secondary_phone', alterSql: `ALTER TABLE orders ADD COLUMN secondary_phone TEXT DEFAULT ''` },
@@ -619,6 +667,8 @@ const D1_COLUMN_MIGRATIONS: Record<string, Array<{ name: string; alterSql: strin
   order_items: [
     { name: 'order_id', alterSql: `ALTER TABLE order_items ADD COLUMN order_id TEXT NOT NULL DEFAULT ''` },
     { name: 'item_id', alterSql: `ALTER TABLE order_items ADD COLUMN item_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'size_id', alterSql: `ALTER TABLE order_items ADD COLUMN size_id TEXT DEFAULT ''` },
+    { name: 'size_name', alterSql: `ALTER TABLE order_items ADD COLUMN size_name TEXT DEFAULT ''` },
     { name: 'name_ar', alterSql: `ALTER TABLE order_items ADD COLUMN name_ar TEXT NOT NULL DEFAULT ''` },
     { name: 'name_en', alterSql: `ALTER TABLE order_items ADD COLUMN name_en TEXT NOT NULL DEFAULT ''` },
     { name: 'quantity', alterSql: `ALTER TABLE order_items ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1` },
@@ -1221,6 +1271,7 @@ export async function d1UpsertMenu(
     for (let ii = 0; ii < items.length; ii++) {
       const it = items[ii];
       const prodDbId = `${menuId}::${it.id}`;
+      const hasSizesFlag = it.hasSizes ? 1 : 0;
       const args = [
         prodDbId,
         menuId,
@@ -1237,22 +1288,44 @@ export async function d1UpsertMenu(
         it.isOffer ? 1 : 0,
         it.isAvailable !== false ? 1 : 0,
         it.isEnhanced ? 1 : 0,
+        hasSizesFlag,
         ii,
       ];
       statements.push(
         db
           .prepare(
-            `INSERT INTO products (id, menu_id, category_id, name_ar, name_en, desc_ar, desc_en, price, old_price, image_url, image_public_id, is_best_seller, is_offer, is_available, is_enhanced, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            `INSERT INTO products (id, menu_id, category_id, name_ar, name_en, desc_ar, desc_en, price, old_price, image_url, image_public_id, is_best_seller, is_offer, is_available, is_enhanced, has_sizes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .bind(...args)
       );
       statements.push(
         db
           .prepare(
-            `INSERT INTO menu_items (id, menu_id, category_id, name_ar, name_en, desc_ar, desc_en, price, old_price, image_url, image_public_id, is_best_seller, is_offer, is_available, is_enhanced, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            `INSERT INTO menu_items (id, menu_id, category_id, name_ar, name_en, desc_ar, desc_en, price, old_price, image_url, image_public_id, is_best_seller, is_offer, is_available, is_enhanced, has_sizes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .bind(...args)
       );
+
+      const sizes = Array.isArray(it.sizes) ? it.sizes : [];
+      for (let si = 0; si < sizes.length; si++) {
+        const sz = sizes[si];
+        const szId = sz.id || `${prodDbId}::sz::${si}`;
+        statements.push(
+          db
+            .prepare(
+              `INSERT INTO product_sizes (id, product_id, name, price, is_active, is_default, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              szId,
+              prodDbId,
+              String(sz.name || '').trim(),
+              Number(sz.price || 0),
+              sz.isActive !== false ? 1 : 0,
+              sz.isDefault ? 1 : 0,
+              typeof sz.sortOrder === 'number' ? sz.sortOrder : si
+            )
+        );
+      }
     }
   }
 
@@ -1636,11 +1709,12 @@ export async function d1CreateOrder(order: any): Promise<any> {
         `INSERT INTO orders (
           id, order_number, menu_id, short_code, restaurant_name,
           branch_id, branch_name, delivery_zone_id, delivery_zone_name,
+          discount_code_id, discount_code, discount_amount,
           customer_name, customer_phone, secondary_phone, whatsapp_number, landline,
           customer_address, customer_latitude, customer_longitude, customer_maps_url,
           order_type, payment_method, notes, subtotal, delivery_fee, total,
           status, items_json, whatsapp_url, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         order.id,
@@ -1652,6 +1726,9 @@ export async function d1CreateOrder(order: any): Promise<any> {
         order.branchName || '',
         order.deliveryZoneId || '',
         order.deliveryZoneName || '',
+        order.discountCodeId || '',
+        order.discountCode || '',
+        Number(order.discountAmount || 0),
         order.customerName,
         order.customerPhone,
         order.secondaryPhone || '',
@@ -1679,13 +1756,15 @@ export async function d1CreateOrder(order: any): Promise<any> {
     statements.push(
       db
         .prepare(
-          `INSERT INTO order_items (id, order_id, item_id, name_ar, name_en, quantity, unit_price, notes, line_total)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO order_items (id, order_id, item_id, size_id, size_name, name_ar, name_en, quantity, unit_price, notes, line_total)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           `${order.id}::${i + 1}`,
           order.id,
           it.itemId || '',
+          it.sizeId || '',
+          it.sizeName || '',
           it.nameAr || '',
           it.nameEn || '',
           Number(it.quantity || 1),
@@ -1696,6 +1775,43 @@ export async function d1CreateOrder(order: any): Promise<any> {
     );
   }
   await db.batch(statements);
+
+  if (order.discountCodeId) {
+    try {
+      const incRes = await db
+        .prepare(
+          `UPDATE discount_codes
+           SET used_count = used_count + 1,
+               updated_at = ?
+           WHERE id = ?
+             AND is_active = 1
+             AND (usage_limit IS NULL OR used_count < usage_limit)`
+        )
+        .bind(new Date().toISOString(), order.discountCodeId)
+        .run();
+
+      if (Number(incRes.meta?.changes || 0) === 0) {
+        await db.batch([
+          db.prepare(`DELETE FROM order_items WHERE order_id = ?`).bind(order.id),
+          db.prepare(`DELETE FROM orders WHERE id = ?`).bind(order.id),
+        ]);
+        const err = new Error('تم استنفاد الحد الأقصى لاستخدام كود الخصم أو لم يعد صالحاً');
+        (err as Error & { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+    } catch (err) {
+      if ((err as Error & { statusCode?: number })?.statusCode !== 400) {
+        await db
+          .batch([
+            db.prepare(`DELETE FROM order_items WHERE order_id = ?`).bind(order.id),
+            db.prepare(`DELETE FROM orders WHERE id = ?`).bind(order.id),
+          ])
+          .catch(() => {});
+      }
+      throw err;
+    }
+  }
+
   return order;
 }
 
@@ -1722,6 +1838,9 @@ export async function d1ListOrders(): Promise<any[]> {
       branchName: String(row.branch_name || ''),
       deliveryZoneId: String(row.delivery_zone_id || ''),
       deliveryZoneName: String(row.delivery_zone_name || ''),
+      discountCodeId: String(row.discount_code_id || ''),
+      discountCode: String(row.discount_code || ''),
+      discountAmount: Number(row.discount_amount || 0),
       customerName: String(row.customer_name || ''),
       customerPhone: String(row.customer_phone || ''),
       secondaryPhone: String(row.secondary_phone || ''),
@@ -2258,4 +2377,265 @@ export async function d1ResolveOrderDeliverySelection(params: {
     deliveryFee: 0,
   };
 }
+
+function mapD1DiscountCodeRow(row: Record<string, unknown>): DiscountCodeRuleRecord & {
+  status: ReturnType<typeof computeDiscountCodeStatus>;
+  createdAt: string;
+  updatedAt: string;
+} {
+  const mapped: DiscountCodeRuleRecord = {
+    id: String(row.id || ''),
+    code: normalizeDiscountCode(row.code),
+    discountType: row.discount_type === 'fixed' ? 'fixed' : 'percent',
+    discountValue: Number(row.discount_value || 0),
+    minOrderAmount:
+      row.min_order_amount !== null &&
+      row.min_order_amount !== undefined &&
+      row.min_order_amount !== ''
+        ? Number(row.min_order_amount)
+        : null,
+    maxDiscountAmount:
+      row.max_discount_amount !== null &&
+      row.max_discount_amount !== undefined &&
+      row.max_discount_amount !== ''
+        ? Number(row.max_discount_amount)
+        : null,
+    usageLimit:
+      row.usage_limit !== null &&
+      row.usage_limit !== undefined &&
+      row.usage_limit !== ''
+        ? Math.round(Number(row.usage_limit))
+        : null,
+    usedCount: Math.max(0, Math.round(Number(row.used_count || 0))),
+    startsAt:
+      row.starts_at !== null && row.starts_at !== undefined && String(row.starts_at).trim() !== ''
+        ? String(row.starts_at)
+        : null,
+    expiresAt:
+      row.expires_at !== null && row.expires_at !== undefined && String(row.expires_at).trim() !== ''
+        ? String(row.expires_at)
+        : null,
+    branchId:
+      row.branch_id !== null && row.branch_id !== undefined && String(row.branch_id).trim() !== ''
+        ? String(row.branch_id)
+        : null,
+    isActive: Number(row.is_active ?? 1) !== 0,
+  };
+  return {
+    ...mapped,
+    status: computeDiscountCodeStatus(mapped),
+    createdAt: String(row.created_at || ''),
+    updatedAt: String(row.updated_at || ''),
+  };
+}
+
+export async function d1ListDiscountCodes() {
+  const db = await ensureD1Schema();
+  if (!db) return [];
+  const res = await db
+    .prepare(`SELECT * FROM discount_codes ORDER BY created_at DESC`)
+    .all<Record<string, unknown>>();
+  return (res.results || []).map(mapD1DiscountCodeRow);
+}
+
+export async function d1GetDiscountCodeByCode(rawCode: string) {
+  const db = await ensureD1Schema();
+  if (!db) return null;
+  const code = normalizeDiscountCode(rawCode);
+  if (!code) return null;
+  const row = await db
+    .prepare(`SELECT * FROM discount_codes WHERE upper(code) = ? LIMIT 1`)
+    .bind(code)
+    .first<Record<string, unknown>>();
+  return row ? mapD1DiscountCodeRow(row) : null;
+}
+
+export async function d1CreateDiscountCode(input: {
+  code: string;
+  discountType: 'percent' | 'fixed';
+  discountValue: number;
+  minOrderAmount: number | null;
+  maxDiscountAmount: number | null;
+  usageLimit: number | null;
+  startsAt: string | null;
+  expiresAt: string | null;
+  branchId: string | null;
+  isActive: boolean;
+}) {
+  const db = await ensureD1Schema();
+  if (!db) throw new Error('Database not configured');
+
+  const cleanCode = normalizeDiscountCode(input.code);
+  const duplicate = await db
+    .prepare(`SELECT id FROM discount_codes WHERE upper(code) = ? LIMIT 1`)
+    .bind(cleanCode)
+    .first<{ id?: string }>();
+  if (duplicate?.id) {
+    return {
+      duplicate: true as const,
+      error: `كود الخصم "${cleanCode}" موجود بالفعل، يرجى اختيار كود آخر` as const,
+    };
+  }
+
+  if (input.branchId) {
+    const br = await db
+      .prepare(`SELECT id FROM branches WHERE id = ? AND (menu_id IS NULL OR menu_id = '') LIMIT 1`)
+      .bind(input.branchId)
+      .first<{ id?: string }>();
+    if (!br?.id) {
+      return { error: 'الفرع المختار غير موجود' as const };
+    }
+  }
+
+  const now = new Date().toISOString();
+  const id = `dc-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+  await db
+    .prepare(
+      `INSERT INTO discount_codes (
+        id, code, discount_type, discount_value, min_order_amount,
+        max_discount_amount, usage_limit, used_count,
+        starts_at, expires_at, branch_id, is_active, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      id,
+      cleanCode,
+      input.discountType,
+      input.discountValue,
+      input.minOrderAmount,
+      input.maxDiscountAmount,
+      input.usageLimit,
+      input.startsAt,
+      input.expiresAt,
+      input.branchId,
+      input.isActive ? 1 : 0,
+      now,
+      now
+    )
+    .run();
+
+  const created = await db
+    .prepare(`SELECT * FROM discount_codes WHERE id = ? LIMIT 1`)
+    .bind(id)
+    .first<Record<string, unknown>>();
+  return { discountCode: created ? mapD1DiscountCodeRow(created) : null };
+}
+
+export async function d1UpdateDiscountCode(
+  id: string,
+  input: {
+    code: string;
+    discountType: 'percent' | 'fixed';
+    discountValue: number;
+    minOrderAmount: number | null;
+    maxDiscountAmount: number | null;
+    usageLimit: number | null;
+    startsAt: string | null;
+    expiresAt: string | null;
+    branchId: string | null;
+    isActive: boolean;
+  }
+) {
+  const db = await ensureD1Schema();
+  if (!db) throw new Error('Database not configured');
+
+  const existing = await db
+    .prepare(`SELECT id FROM discount_codes WHERE id = ? LIMIT 1`)
+    .bind(id)
+    .first<{ id?: string }>();
+  if (!existing?.id) return { notFound: true as const };
+
+  const cleanCode = normalizeDiscountCode(input.code);
+  const duplicate = await db
+    .prepare(`SELECT id FROM discount_codes WHERE upper(code) = ? AND id != ? LIMIT 1`)
+    .bind(cleanCode, id)
+    .first<{ id?: string }>();
+  if (duplicate?.id) {
+    return {
+      duplicate: true as const,
+      error: `كود الخصم "${cleanCode}" موجود بالفعل لكود آخر` as const,
+    };
+  }
+
+  if (input.branchId) {
+    const br = await db
+      .prepare(`SELECT id FROM branches WHERE id = ? AND (menu_id IS NULL OR menu_id = '') LIMIT 1`)
+      .bind(input.branchId)
+      .first<{ id?: string }>();
+    if (!br?.id) {
+      return { error: 'الفرع المختار غير موجود' as const };
+    }
+  }
+
+  await db
+    .prepare(
+      `UPDATE discount_codes
+       SET code = ?, discount_type = ?, discount_value = ?, min_order_amount = ?,
+           max_discount_amount = ?, usage_limit = ?, starts_at = ?, expires_at = ?,
+           branch_id = ?, is_active = ?, updated_at = ?
+       WHERE id = ?`
+    )
+    .bind(
+      cleanCode,
+      input.discountType,
+      input.discountValue,
+      input.minOrderAmount,
+      input.maxDiscountAmount,
+      input.usageLimit,
+      input.startsAt,
+      input.expiresAt,
+      input.branchId,
+      input.isActive ? 1 : 0,
+      new Date().toISOString(),
+      id
+    )
+    .run();
+
+  const updated = await db
+    .prepare(`SELECT * FROM discount_codes WHERE id = ? LIMIT 1`)
+    .bind(id)
+    .first<Record<string, unknown>>();
+  return { discountCode: updated ? mapD1DiscountCodeRow(updated) : null };
+}
+
+export async function d1ToggleDiscountCode(id: string, isActive?: boolean) {
+  const db = await ensureD1Schema();
+  if (!db) throw new Error('Database not configured');
+  const existing = await db
+    .prepare(`SELECT id, is_active FROM discount_codes WHERE id = ? LIMIT 1`)
+    .bind(id)
+    .first<{ id?: string; is_active?: number }>();
+  if (!existing?.id) return null;
+
+  const nextActive =
+    typeof isActive === 'boolean'
+      ? isActive
+        ? 1
+        : 0
+      : Number(existing.is_active ?? 1) === 1
+      ? 0
+      : 1;
+
+  await db
+    .prepare(`UPDATE discount_codes SET is_active = ?, updated_at = ? WHERE id = ?`)
+    .bind(nextActive, new Date().toISOString(), id)
+    .run();
+
+  const updated = await db
+    .prepare(`SELECT * FROM discount_codes WHERE id = ? LIMIT 1`)
+    .bind(id)
+    .first<Record<string, unknown>>();
+  return updated ? mapD1DiscountCodeRow(updated) : null;
+}
+
+export async function d1DeleteDiscountCode(id: string): Promise<boolean> {
+  const db = await ensureD1Schema();
+  if (!db) throw new Error('Database not configured');
+  const res = await db
+    .prepare(`DELETE FROM discount_codes WHERE id = ?`)
+    .bind(id)
+    .run();
+  return Number(res.meta?.changes || 0) > 0;
+}
+
 

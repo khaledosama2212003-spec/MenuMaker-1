@@ -32,6 +32,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AppliedDiscountInfo,
   BranchRecord,
   CustomerThemeId,
   DeliveryZoneRecord,
@@ -58,6 +59,7 @@ import {
   extractGoogleMapsEmbedSrc,
   formatWhatsAppNumber,
   isRestaurantOpenNow,
+  normalizeDiscountCode,
   normalizeExternalUrl,
   sanitizeEgyptianLandlineInput,
   sanitizeEgyptianMobileInput,
@@ -82,6 +84,7 @@ import {
   apiSubmitOrder,
   apiTrackItemClick,
   apiTrackMenuView,
+  apiValidateDiscountCode,
 } from '../utils/apiClient';
 
 function haversineDistanceKm(
@@ -107,6 +110,8 @@ function haversineDistanceKm(
 interface CartEntry {
   cartKey: string;
   itemId: string;
+  sizeId?: string;
+  sizeName?: string;
   nameAr: string;
   nameEn: string;
   price: number;
@@ -448,6 +453,13 @@ function ActiveCustomerMenuView({
   const [geoStatusMsg, setGeoStatusMsg] = useState<string | null>(null);
   const [geoLoading, setGeoLoading] = useState(false);
 
+  const [discountCodeInput, setDiscountCodeInput] = useState('');
+  const [appliedDiscount, setAppliedDiscount] =
+    useState<AppliedDiscountInfo | null>(null);
+  const [discountError, setDiscountError] = useState<string | null>(null);
+  const [discountNotice, setDiscountNotice] = useState<string | null>(null);
+  const [validatingDiscount, setValidatingDiscount] = useState(false);
+
   const isPreviewMode =
     shortCode.startsWith('preview-') ||
     shortCode.startsWith('selective-live-') ||
@@ -467,6 +479,8 @@ function ActiveCustomerMenuView({
   const categoriesAnchorRef = useRef<HTMLDivElement>(null);
   const galleryScrollRef = useRef<HTMLDivElement>(null);
   const viewTrackedKeyRef = useRef<string>('');
+  const discountValidationSeqRef = useRef(0);
+  const lastValidatedDiscountSigRef = useRef('');
 
   const analyticsMenuKey = menu.shortCode || menu.id || shortCode;
 
@@ -648,14 +662,135 @@ function ActiveCustomerMenuView({
 
   const cartSummary = useMemo(() => {
     const count = cart.reduce((sum, c) => sum + c.quantity, 0);
-    const subtotal = cart.reduce((sum, c) => sum + c.price * c.quantity, 0);
+    const subtotal =
+      Math.round(cart.reduce((sum, c) => sum + c.price * c.quantity, 0) * 100) /
+      100;
     const deliveryFee =
       orderType === 'delivery' && selectedZone
         ? Number(selectedZone.deliveryFee) || 0
         : 0;
-    const total = subtotal + deliveryFee;
-    return { count, subtotal, deliveryFee, total };
-  }, [cart, orderType, selectedZone]);
+    // Discount always applies to items subtotal only, never to delivery fee
+    const discountAmount = appliedDiscount
+      ? Math.min(subtotal, Math.max(0, Number(appliedDiscount.discountAmount) || 0))
+      : 0;
+    const total = Math.max(
+      0,
+      Math.round((subtotal - discountAmount + deliveryFee) * 100) / 100
+    );
+    return { count, subtotal, discountAmount, deliveryFee, total };
+  }, [cart, orderType, selectedZone, appliedDiscount]);
+
+  const handleApplyDiscountCode = async () => {
+    const normalized = normalizeDiscountCode(discountCodeInput);
+    setDiscountCodeInput(normalized);
+    setDiscountNotice(null);
+    if (!normalized) {
+      setDiscountError(
+        isRtl ? 'من فضلك اكتب كود الخصم أولاً' : 'Please enter a discount code'
+      );
+      return;
+    }
+    if (cartSummary.subtotal <= 0) {
+      setDiscountError(
+        isRtl ? 'أضف أصنافاً للسلة أولاً' : 'Add items to your cart first'
+      );
+      return;
+    }
+
+    const seq = ++discountValidationSeqRef.current;
+    setValidatingDiscount(true);
+    setDiscountError(null);
+    try {
+      const res = await apiValidateDiscountCode({
+        code: normalized,
+        subtotal: cartSummary.subtotal,
+        branchId: selectedBranchId || undefined,
+      });
+      if (seq !== discountValidationSeqRef.current) return;
+      if (res.ok && res.applied) {
+        lastValidatedDiscountSigRef.current = `${res.applied.code}|${cartSummary.subtotal}|${selectedBranchId}`;
+        setAppliedDiscount(res.applied);
+        setDiscountCodeInput(res.applied.code);
+        setDiscountError(null);
+        setDiscountNotice(null);
+      } else {
+        lastValidatedDiscountSigRef.current = '';
+        setAppliedDiscount(null);
+        setDiscountError(
+          res.error || (isRtl ? 'كود الخصم غير صالح' : 'Invalid discount code')
+        );
+      }
+    } finally {
+      if (seq === discountValidationSeqRef.current) {
+        setValidatingDiscount(false);
+      }
+    }
+  };
+
+  const handleRemoveDiscountCode = () => {
+    discountValidationSeqRef.current += 1;
+    lastValidatedDiscountSigRef.current = '';
+    setAppliedDiscount(null);
+    setDiscountError(null);
+    setDiscountNotice(null);
+  };
+
+  // Re-validate active discount code automatically if cart subtotal or selected branch changes
+  useEffect(() => {
+    const activeCode = appliedDiscount?.code;
+    if (!activeCode) return;
+
+    if (cartSummary.subtotal <= 0) {
+      lastValidatedDiscountSigRef.current = '';
+      setAppliedDiscount(null);
+      setDiscountError(null);
+      setDiscountNotice(null);
+      return;
+    }
+
+    const sig = `${activeCode}|${cartSummary.subtotal}|${selectedBranchId}`;
+    if (sig === lastValidatedDiscountSigRef.current) return;
+
+    let cancelled = false;
+    const seq = ++discountValidationSeqRef.current;
+    setValidatingDiscount(true);
+
+    void apiValidateDiscountCode({
+      code: activeCode,
+      subtotal: cartSummary.subtotal,
+      branchId: selectedBranchId || undefined,
+    })
+      .then((res) => {
+        if (cancelled || seq !== discountValidationSeqRef.current) return;
+        if (res.ok && res.applied) {
+          lastValidatedDiscountSigRef.current = `${res.applied.code}|${cartSummary.subtotal}|${selectedBranchId}`;
+          setAppliedDiscount(res.applied);
+          setDiscountError(null);
+          setDiscountNotice(null);
+        } else {
+          lastValidatedDiscountSigRef.current = '';
+          setAppliedDiscount(null);
+          const reason =
+            res.error ||
+            (isRtl ? 'لم يعد مستوفياً لشروط الطلب' : 'No longer applies to order');
+          setDiscountError(null);
+          setDiscountNotice(
+            isRtl
+              ? `تم إلغاء كود الخصم (${activeCode}): ${reason}`
+              : `Discount code (${activeCode}) removed: ${reason}`
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled && seq === discountValidationSeqRef.current) {
+          setValidatingDiscount(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [appliedDiscount?.code, cartSummary.subtotal, selectedBranchId, isRtl]);
 
   useEffect(() => {
     if (!highlightedPart || !rootPreviewRef.current) return;
@@ -2910,6 +3045,9 @@ function ActiveCustomerMenuView({
 
                     const buildWhatsAppMessage = (
                       orderIdValue: string | null,
+                      subtotalValue: number,
+                      discountCodeValue: string | null,
+                      discountAmountValue: number,
                       feeValue: number,
                       totalValue: number,
                       branchLabel: string,
@@ -2947,7 +3085,12 @@ function ActiveCustomerMenuView({
                         `🛒 *الأصناف:*`,
                         itemsLines,
                         `━━━━━━━━━━━━━━`,
-                        `💵 *المجموع:* ${cartSummary.subtotal} جنيه`,
+                        `💵 *مجموع الأصناف:* ${subtotalValue} جنيه`,
+                        ...(discountAmountValue > 0
+                          ? [
+                              `🏷️ *خصم${discountCodeValue ? ` (${discountCodeValue})` : ''}:* -${discountAmountValue} جنيه`,
+                            ]
+                          : []),
                         ...(orderType === 'delivery'
                           ? [`🛵 *التوصيل:* ${feeValue} جنيه`]
                           : []),
@@ -2963,6 +3106,9 @@ function ActiveCustomerMenuView({
                     const zoneTitle = selectedZone?.name || '';
                     const draftMsg = buildWhatsAppMessage(
                       null,
+                      cartSummary.subtotal,
+                      appliedDiscount?.code || null,
+                      cartSummary.discountAmount,
                       cartSummary.deliveryFee,
                       cartSummary.total,
                       branchTitle,
@@ -2982,6 +3128,7 @@ function ActiveCustomerMenuView({
                       branchId: selectedBranchId || undefined,
                       deliveryZoneId:
                         orderType === 'delivery' ? selectedZoneId : undefined,
+                      discountCode: appliedDiscount?.code || undefined,
                       customerName: cleanName,
                       customerPhone: primaryCheck.ok ? primaryCheck.value : customerPhone,
                       secondaryPhone:
@@ -3012,17 +3159,33 @@ function ActiveCustomerMenuView({
                     });
 
                     if (!savedRes.ok) {
-                      setCheckoutError(
+                      const errText =
                         savedRes.error ||
-                          (isRtl
-                            ? 'تعذر حفظ الطلب، يرجى مراجعة البيانات والمحاولة مرة أخرى'
-                            : 'Failed to submit order, please review your selection')
-                      );
+                        (isRtl
+                          ? 'تعذر حفظ الطلب، يرجى مراجعة البيانات والمحاولة مرة أخرى'
+                          : 'Failed to submit order, please review your selection');
+                      if (
+                        appliedDiscount &&
+                        savedRes.error &&
+                        (savedRes.error.includes('كود') ||
+                          savedRes.error.includes('الخصم'))
+                      ) {
+                        lastValidatedDiscountSigRef.current = '';
+                        setAppliedDiscount(null);
+                        setDiscountError(savedRes.error);
+                      }
+                      setCheckoutError(errText);
                       return;
                     }
 
                     const finalOrderId =
                       savedRes.order?.id || `ORD-${Date.now().toString(36).toUpperCase()}`;
+                    const authoritativeSubtotal =
+                      savedRes.order?.subtotal ?? cartSummary.subtotal;
+                    const authoritativeDiscountCode =
+                      savedRes.order?.discountCode ?? appliedDiscount?.code ?? null;
+                    const authoritativeDiscountAmount =
+                      savedRes.order?.discountAmount ?? cartSummary.discountAmount;
                     const authoritativeFee =
                       savedRes.order?.deliveryFee ?? cartSummary.deliveryFee;
                     const authoritativeTotal =
@@ -3036,6 +3199,9 @@ function ActiveCustomerMenuView({
 
                     const finalWaMsg = buildWhatsAppMessage(
                       finalOrderId,
+                      authoritativeSubtotal,
+                      authoritativeDiscountCode,
+                      authoritativeDiscountAmount,
                       authoritativeFee,
                       authoritativeTotal,
                       authoritativeBranch,
@@ -3047,6 +3213,12 @@ function ActiveCustomerMenuView({
                           finalWaMsg
                         )}`
                       : '#';
+
+                    lastValidatedDiscountSigRef.current = '';
+                    setAppliedDiscount(null);
+                    setDiscountCodeInput('');
+                    setDiscountError(null);
+                    setDiscountNotice(null);
 
                     setCart([]);
                     try {
@@ -3695,14 +3867,106 @@ function ActiveCustomerMenuView({
                   </div>
                 </div>
 
+                {/* Discount Code Input */}
+                <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 space-y-2.5">
+                  <label className="flex items-center gap-1.5 text-xs font-extrabold text-slate-800">
+                    <Tag className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span>{isRtl ? 'كود الخصم (اختياري)' : 'Discount Code (optional)'}</span>
+                  </label>
+
+                  {appliedDiscount ? (
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-extrabold text-emerald-800 flex items-center gap-1.5">
+                          <Check className="w-3.5 h-3.5 shrink-0" />
+                          <span dir="ltr" className="font-mono">
+                            {appliedDiscount.code}
+                          </span>
+                        </p>
+                        <p className="text-[11px] font-bold text-emerald-700 mt-0.5 tabular-nums">
+                          {isRtl
+                            ? `تم خصم ${cartSummary.discountAmount} ${labels.currency} من قيمة الأصناف`
+                            : `Saved ${cartSummary.discountAmount} ${labels.currency} on items`}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleRemoveDiscountCode}
+                        className="px-2.5 py-1.5 rounded-lg bg-white border border-emerald-200 hover:bg-emerald-100 text-xs font-extrabold text-emerald-800 cursor-pointer shrink-0"
+                      >
+                        {isRtl ? 'إلغاء' : 'Remove'}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        dir="ltr"
+                        value={discountCodeInput}
+                        onChange={(e) => {
+                          setDiscountCodeInput(normalizeDiscountCode(e.target.value));
+                          if (discountError) setDiscountError(null);
+                          if (discountNotice) setDiscountNotice(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleApplyDiscountCode();
+                          }
+                        }}
+                        placeholder={isRtl ? 'مثال: SAVE20' : 'e.g. SAVE20'}
+                        className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-mono font-bold uppercase focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleApplyDiscountCode()}
+                        disabled={validatingDiscount || !discountCodeInput.trim()}
+                        className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer shrink-0"
+                      >
+                        {validatingDiscount
+                          ? isRtl
+                            ? 'جاري التحقق...'
+                            : 'Checking...'
+                          : isRtl
+                          ? 'تطبيق'
+                          : 'Apply'}
+                      </button>
+                    </div>
+                  )}
+
+                  {discountError && (
+                    <p className="text-[11px] font-bold text-red-600 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
+                      {discountError}
+                    </p>
+                  )}
+
+                  {discountNotice && !discountError && (
+                    <p className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                      {discountNotice}
+                    </p>
+                  )}
+                </div>
+
                 {/* Totals */}
                 <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 space-y-1.5 text-xs">
                   <div className="flex items-center justify-between text-slate-600 font-bold">
-                    <span>{isRtl ? 'المجموع الفرعي' : 'Subtotal'}</span>
+                    <span>{isRtl ? 'مجموع الأصناف' : 'Items Subtotal'}</span>
                     <span className="tabular-nums">
                       {cartSummary.subtotal} {labels.currency}
                     </span>
                   </div>
+                  {appliedDiscount && cartSummary.discountAmount > 0 && (
+                    <div className="flex items-center justify-between text-emerald-700 font-extrabold">
+                      <span>
+                        {isRtl
+                          ? `الخصم (${appliedDiscount.code})`
+                          : `Discount (${appliedDiscount.code})`}
+                      </span>
+                      <span className="tabular-nums">
+                        -{cartSummary.discountAmount} {labels.currency}
+                      </span>
+                    </div>
+                  )}
                   {orderType === 'delivery' && (
                     <div className="flex items-center justify-between text-slate-600 font-bold">
                       <span>{labels.deliveryFee}</span>
@@ -3716,7 +3980,7 @@ function ActiveCustomerMenuView({
                     </div>
                   )}
                   <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between text-sm font-extrabold text-slate-900">
-                    <span>{isRtl ? 'الإجمالي' : 'Total'}</span>
+                    <span>{isRtl ? 'الإجمالي النهائي' : 'Final Total'}</span>
                     <span className="tabular-nums text-emerald-700">
                       {cartSummary.total} {labels.currency}
                     </span>

@@ -2,18 +2,22 @@ import {
   d1CountUsers,
   d1CreateBranch,
   d1CreateDeliveryZone,
+  d1CreateDiscountCode,
   d1CreateOrder,
   d1DeleteBranch,
   d1DeleteDeliveryZone,
+  d1DeleteDiscountCode,
   d1DeleteImage,
   d1GetAdminCredential,
   d1GetAllTemplateSettings,
+  d1GetDiscountCodeByCode,
   d1GetMenuByShortCode,
   d1GetOwnerAdmin,
   d1GetPublicDeliveryOptions,
   d1GetSetting,
   d1ListBranches,
   d1ListDeliveryZones,
+  d1ListDiscountCodes,
   d1ListMenus,
   d1ListOrders,
   d1PermanentDeleteMenu,
@@ -24,9 +28,11 @@ import {
   d1SetSetting,
   d1ToggleBranch,
   d1ToggleDeliveryZone,
+  d1ToggleDiscountCode,
   d1TrashMenus,
   d1UpdateBranch,
   d1UpdateDeliveryZone,
+  d1UpdateDiscountCode,
   d1UpdateMenuStatus,
   d1UpdateOrderStatus,
   d1UpsertMenu,
@@ -493,6 +499,9 @@ export interface ServerOrderRecord {
   branchName?: string;
   deliveryZoneId?: string;
   deliveryZoneName?: string;
+  discountCodeId?: string;
+  discountCode?: string;
+  discountAmount?: number;
   customerName: string;
   customerPhone: string;
   secondaryPhone?: string;
@@ -604,4 +613,40 @@ export async function dbResolveOrderDeliverySelection(
   requireD1Configured();
   return d1ResolveOrderDeliverySelection(params);
 }
+
+export async function dbListDiscountCodes() {
+  requireD1Configured();
+  return d1ListDiscountCodes();
+}
+
+export async function dbGetDiscountCodeByCode(code: string) {
+  requireD1Configured();
+  return d1GetDiscountCodeByCode(code);
+}
+
+export async function dbCreateDiscountCode(
+  input: Parameters<typeof d1CreateDiscountCode>[0]
+) {
+  requireD1Configured();
+  return d1CreateDiscountCode(input);
+}
+
+export async function dbUpdateDiscountCode(
+  id: string,
+  input: Parameters<typeof d1UpdateDiscountCode>[1]
+) {
+  requireD1Configured();
+  return d1UpdateDiscountCode(id, input);
+}
+
+export async function dbToggleDiscountCode(id: string, isActive?: boolean) {
+  requireD1Configured();
+  return d1ToggleDiscountCode(id, isActive);
+}
+
+export async function dbDeleteDiscountCode(id: string) {
+  requireD1Configured();
+  return d1DeleteDiscountCode(id);
+}
+
 
