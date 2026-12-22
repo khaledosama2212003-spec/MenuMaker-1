@@ -36,13 +36,21 @@ export function OwnerAuthGate({
       .then((status) => {
         if (!active) return;
         setIsConfigured(status.configured);
+        setErrorMsg(null);
         if (status.authenticated) {
           onUnlocked();
         }
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (!active) return;
         setIsConfigured(true);
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : isRtl
+            ? 'تعذر الاتصال بالخادم أو قاعدة البيانات Cloudflare D1 (DB).'
+            : 'Unable to reach server or Cloudflare D1 (DB) database.';
+        setErrorMsg(msg);
       })
       .finally(() => {
         if (active) setCheckingStatus(false);
@@ -50,7 +58,7 @@ export function OwnerAuthGate({
     return () => {
       active = false;
     };
-  }, [onUnlocked]);
+  }, [onUnlocked, isRtl]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -94,8 +102,14 @@ export function OwnerAuthGate({
       } else {
         setErrorMsg(result.error || copy.ownerWrongPassword);
       }
-    } catch {
-      setErrorMsg(copy.ownerWrongPassword);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : isRtl
+          ? 'تعذر الاتصال بالخادم أو قاعدة البيانات Cloudflare D1 (DB).'
+          : 'Unable to reach server or Cloudflare D1 (DB) database.';
+      setErrorMsg(msg);
     } finally {
       setSubmitting(false);
     }

@@ -71,15 +71,44 @@ export async function apiGetHealth(): Promise<BackendHealthStatus> {
   }
 }
 
+async function parseJsonSafe<T>(res: Response): Promise<{
+  data: T | null;
+  isJson: boolean;
+}> {
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.toLowerCase().includes('application/json')) {
+    return { data: null, isJson: false };
+  }
+  try {
+    return { data: (await res.json()) as T, isJson: true };
+  } catch {
+    return { data: null, isJson: false };
+  }
+}
+
+function buildNonJsonApiError(status: number): string {
+  if (status === 404 || status === 405) {
+    return 'مسار الخادم /api غير متاح على هذا النشر — تأكد من نشر مجلد functions على Cloudflare Pages.';
+  }
+  if (status === 503) {
+    return 'قاعدة البيانات Cloudflare D1 (الربط: DB) غير مربوطة أو غير متاحة حالياً.';
+  }
+  return `استجابة غير متوقعة من الخادم (HTTP ${status}) — تأكد من إعدادات Cloudflare Pages وربط D1 (DB).`;
+}
+
 export async function apiGetAdminStatus(): Promise<AdminAuthStatus> {
   const res = await fetch('/api/admin/status', {
     credentials: 'include',
     headers: getAdminAuthHeaders(),
   });
-  if (!res.ok) {
-    throw new Error('Failed to check admin auth status');
+  const parsed = await parseJsonSafe<AdminAuthStatus & { error?: string }>(res);
+  if (!parsed.isJson || !parsed.data) {
+    throw new Error(buildNonJsonApiError(res.status));
   }
-  const data = (await res.json()) as AdminAuthStatus;
+  if (!res.ok) {
+    throw new Error(parsed.data.error || buildNonJsonApiError(res.status));
+  }
+  const data = parsed.data;
   if (data.authenticated && data.sessionToken && !adminSessionToken) {
     setAdminSessionToken(data.sessionToken);
   }
@@ -102,12 +131,16 @@ export async function apiSetupAdminPassword(params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = (await res.json()) as {
+  const parsed = await parseJsonSafe<{
     ok: boolean;
     token?: string;
     owner?: OwnerAdminProfile;
     error?: string;
-  };
+  }>(res);
+  if (!parsed.isJson || !parsed.data) {
+    return { ok: false, error: buildNonJsonApiError(res.status) };
+  }
+  const data = parsed.data;
   if (data.ok && data.token) {
     setAdminSessionToken(data.token);
   }
@@ -129,12 +162,16 @@ export async function apiLoginAdmin(params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = (await res.json()) as {
+  const parsed = await parseJsonSafe<{
     ok: boolean;
     token?: string;
     owner?: OwnerAdminProfile;
     error?: string;
-  };
+  }>(res);
+  if (!parsed.isJson || !parsed.data) {
+    return { ok: false, error: buildNonJsonApiError(res.status) };
+  }
+  const data = parsed.data;
   if (data.ok && data.token) {
     setAdminSessionToken(data.token);
   }
@@ -168,7 +205,15 @@ export async function apiUpdateAdminPassword(password: string): Promise<{
     }),
     body: JSON.stringify({ password }),
   });
-  return (await res.json()) as { ok: boolean; loggedOut?: boolean; error?: string };
+  const parsed = await parseJsonSafe<{
+    ok: boolean;
+    loggedOut?: boolean;
+    error?: string;
+  }>(res);
+  if (!parsed.isJson || !parsed.data) {
+    return { ok: false, error: buildNonJsonApiError(res.status) };
+  }
+  return parsed.data;
 }
 
 export async function apiUpdateAdminAccount(params: {
@@ -191,12 +236,16 @@ export async function apiUpdateAdminAccount(params: {
     }),
     body: JSON.stringify(params),
   });
-  const data = (await res.json().catch(() => ({}))) as {
+  const parsed = await parseJsonSafe<{
     ok: boolean;
     email?: string;
     loggedOut?: boolean;
     error?: string;
-  };
+  }>(res);
+  if (!parsed.isJson || !parsed.data) {
+    return { ok: false, error: buildNonJsonApiError(res.status) };
+  }
+  const data = parsed.data;
   if (data.ok) {
     setAdminSessionToken(null);
   }

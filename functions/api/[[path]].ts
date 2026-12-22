@@ -1,0 +1,2207 @@
+// Native Cloudflare Pages Function for /api/*
+// Runs directly on Cloudflare Workers runtime using bindings:
+//   - env.DB     (Cloudflare D1 database)
+//   - env.IMAGES (Cloudflare R2 bucket)
+//   - env.ADMIN_EMAIL / env.ADMIN_PASSWORD (used ONLY once when `users` table is empty)
+//   - env.SESSION_SECRET (optional; falls back to secret stored in D1 `admin_credentials`)
+
+interface D1Meta {
+  changes?: number;
+  last_row_id?: number;
+  duration?: number;
+}
+
+interface D1Result<T = Record<string, unknown>> {
+  results?: T[];
+  success?: boolean;
+  meta?: D1Meta;
+}
+
+interface D1PreparedStatement {
+  bind(...values: unknown[]): D1PreparedStatement;
+  all<T = Record<string, unknown>>(): Promise<D1Result<T>>;
+  first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
+  run<T = Record<string, unknown>>(): Promise<D1Result<T>>;
+}
+
+interface D1Database {
+  prepare(query: string): D1PreparedStatement;
+  batch<T = Record<string, unknown>>(
+    statements: D1PreparedStatement[]
+  ): Promise<D1Result<T>[]>;
+}
+
+interface R2HTTPMetadata {
+  contentType?: string;
+  cacheControl?: string;
+}
+
+interface R2ObjectBody {
+  key: string;
+  size: number;
+  httpMetadata?: R2HTTPMetadata;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+interface R2Bucket {
+  put(
+    key: string,
+    value: ArrayBuffer | ArrayBufferView | Uint8Array | string | ReadableStream | Blob | null,
+    options?: { httpMetadata?: R2HTTPMetadata; customMetadata?: Record<string, string> }
+  ): Promise<unknown>;
+  get(key: string): Promise<R2ObjectBody | null>;
+  delete(keys: string | string[]): Promise<void>;
+}
+
+interface CloudflareEnv {
+  DB?: D1Database;
+  IMAGES?: R2Bucket;
+  ADMIN_EMAIL?: string;
+  ADMIN_PASSWORD?: string;
+  OWNER_EMAIL?: string;
+  OWNER_PASSWORD?: string;
+  SESSION_SECRET?: string;
+}
+
+interface PagesEventContext {
+  request: Request;
+  env: CloudflareEnv;
+  params: { path?: string | string[] };
+}
+
+const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_COOKIE_NAME = 'mm_admin_session';
+const PBKDF2_ITERATIONS = 100_000;
+const ALLOWED_FOLDERS = new Set(['uploads', 'avatars', 'products']);
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
+
+const ALLOWED_MIME_EXT = new Map<string, string>([
+  ['image/jpeg', 'jpg'],
+  ['image/jpg', 'jpg'],
+  ['image/png', 'png'],
+  ['image/webp', 'webp'],
+  ['image/gif', 'gif'],
+  ['image/avif', 'avif'],
+  ['video/mp4', 'mp4'],
+  ['video/webm', 'webm'],
+  ['video/quicktime', 'mov'],
+]);
+
+const EXT_TO_MIME = new Map<string, string>([
+  ['jpg', 'image/jpeg'],
+  ['jpeg', 'image/jpeg'],
+  ['png', 'image/png'],
+  ['webp', 'image/webp'],
+  ['gif', 'image/gif'],
+  ['avif', 'image/avif'],
+  ['mp4', 'video/mp4'],
+  ['webm', 'video/webm'],
+  ['mov', 'video/quicktime'],
+]);
+
+const D1_SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL DEFAULT 'Admin',
+    role TEXT NOT NULL DEFAULT 'owner',
+    password_hash TEXT NOT NULL DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS admins (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL DEFAULT 'Admin',
+    role TEXT NOT NULL DEFAULT 'owner',
+    password_hash TEXT NOT NULL DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS menus (
+    id TEXT PRIMARY KEY,
+    short_code TEXT UNIQUE NOT NULL,
+    restaurant_type TEXT DEFAULT 'restaurant',
+    restaurant_name_ar TEXT NOT NULL DEFAULT '',
+    restaurant_name_en TEXT NOT NULL DEFAULT '',
+    menu_language_mode TEXT DEFAULT 'both',
+    phone TEXT NOT NULL DEFAULT '',
+    whatsapp_phone TEXT DEFAULT '',
+    phone2 TEXT DEFAULT '',
+    phone3 TEXT DEFAULT '',
+    phone4 TEXT DEFAULT '',
+    address_ar TEXT DEFAULT '',
+    address_en TEXT DEFAULT '',
+    welcome_ar TEXT DEFAULT '',
+    welcome_en TEXT DEFAULT '',
+    show_welcome_phrase INTEGER DEFAULT 1,
+    open_time TEXT DEFAULT '',
+    close_time TEXT DEFAULT '',
+    has_delivery INTEGER DEFAULT 0,
+    has_takeaway INTEGER DEFAULT 0,
+    has_dine_in INTEGER DEFAULT 0,
+    min_order REAL DEFAULT 0,
+    delivery_fee REAL DEFAULT 0,
+    logo_url TEXT DEFAULT '',
+    logo_public_id TEXT DEFAULT '',
+    keep_original_logo INTEGER DEFAULT 1,
+    brand_bg_image_url TEXT DEFAULT '',
+    brand_bg_image_public_id TEXT DEFAULT '',
+    menu_bg_mode TEXT DEFAULT 'solid',
+    menu_bg_image_url TEXT DEFAULT '',
+    menu_bg_image_public_id TEXT DEFAULT '',
+    menu_bg_color TEXT DEFAULT '',
+    theme TEXT DEFAULT 'black-gold',
+    template_id TEXT DEFAULT '',
+    template_settings TEXT,
+    allow_customer_color_choice INTEGER DEFAULT 0,
+    show_qr_code INTEGER DEFAULT 0,
+    custom_domain TEXT DEFAULT '',
+    is_active INTEGER DEFAULT 1,
+    menu_status TEXT DEFAULT 'active',
+    deleted_at INTEGER,
+    menu_data_json TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS categories (
+    id TEXT PRIMARY KEY,
+    menu_id TEXT NOT NULL,
+    name_ar TEXT NOT NULL DEFAULT '',
+    name_en TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS products (
+    id TEXT PRIMARY KEY,
+    menu_id TEXT NOT NULL,
+    category_id TEXT NOT NULL,
+    name_ar TEXT NOT NULL DEFAULT '',
+    name_en TEXT NOT NULL DEFAULT '',
+    desc_ar TEXT DEFAULT '',
+    desc_en TEXT DEFAULT '',
+    price REAL NOT NULL DEFAULT 0,
+    old_price REAL,
+    image_url TEXT DEFAULT '',
+    image_public_id TEXT DEFAULT '',
+    is_best_seller INTEGER DEFAULT 0,
+    is_offer INTEGER DEFAULT 0,
+    is_available INTEGER DEFAULT 1,
+    is_enhanced INTEGER DEFAULT 0,
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS menu_items (
+    id TEXT PRIMARY KEY,
+    menu_id TEXT NOT NULL,
+    category_id TEXT NOT NULL,
+    name_ar TEXT NOT NULL DEFAULT '',
+    name_en TEXT NOT NULL DEFAULT '',
+    desc_ar TEXT DEFAULT '',
+    desc_en TEXT DEFAULT '',
+    price REAL NOT NULL DEFAULT 0,
+    old_price REAL,
+    image_url TEXT DEFAULT '',
+    image_public_id TEXT DEFAULT '',
+    is_best_seller INTEGER DEFAULT 0,
+    is_offer INTEGER DEFAULT 0,
+    is_available INTEGER DEFAULT 1,
+    is_enhanced INTEGER DEFAULT 0,
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS branches (
+    id TEXT PRIMARY KEY,
+    menu_id TEXT NOT NULL,
+    name_ar TEXT DEFAULT '',
+    name_en TEXT DEFAULT '',
+    address_ar TEXT DEFAULT '',
+    address_en TEXT DEFAULT '',
+    phone TEXT DEFAULT '',
+    whatsapp TEXT DEFAULT '',
+    working_hours TEXT DEFAULT '',
+    google_maps_url TEXT DEFAULT '',
+    google_maps_embed_url TEXT DEFAULT '',
+    google_reviews_url TEXT DEFAULT '',
+    sort_order INTEGER DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS social_links (
+    menu_id TEXT PRIMARY KEY,
+    phone TEXT DEFAULT '',
+    show_phone INTEGER DEFAULT 1,
+    whatsapp_number TEXT DEFAULT '',
+    whatsapp_link TEXT DEFAULT '',
+    show_whatsapp INTEGER DEFAULT 1,
+    instagram_link TEXT DEFAULT '',
+    show_instagram INTEGER DEFAULT 1,
+    tiktok_link TEXT DEFAULT '',
+    show_tiktok INTEGER DEFAULT 1,
+    facebook_link TEXT DEFAULT '',
+    show_facebook INTEGER DEFAULT 1,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS template_settings (
+    template_id TEXT PRIMARY KEY,
+    colors TEXT NOT NULL DEFAULT '{}',
+    fonts TEXT NOT NULL DEFAULT '{}',
+    design TEXT NOT NULL DEFAULT '{}',
+    layout_order TEXT NOT NULL DEFAULT '[]',
+    backgrounds TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS images (
+    id TEXT PRIMARY KEY,
+    menu_id TEXT NOT NULL,
+    entity_type TEXT NOT NULL DEFAULT 'product',
+    entity_id TEXT DEFAULT '',
+    folder TEXT NOT NULL DEFAULT 'products',
+    secure_url TEXT NOT NULL,
+    public_id TEXT NOT NULL,
+    caption TEXT DEFAULT '',
+    slot INTEGER,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS site_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS admin_credentials (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY,
+    order_number TEXT NOT NULL,
+    menu_id TEXT NOT NULL,
+    short_code TEXT NOT NULL DEFAULT '',
+    restaurant_name TEXT NOT NULL DEFAULT '',
+    customer_name TEXT NOT NULL,
+    customer_phone TEXT NOT NULL,
+    customer_address TEXT DEFAULT '',
+    order_type TEXT NOT NULL DEFAULT 'delivery',
+    payment_method TEXT NOT NULL DEFAULT 'cash',
+    notes TEXT DEFAULT '',
+    subtotal REAL NOT NULL DEFAULT 0,
+    delivery_fee REAL NOT NULL DEFAULT 0,
+    total REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'new',
+    items_json TEXT NOT NULL DEFAULT '[]',
+    whatsapp_url TEXT DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS order_items (
+    id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL,
+    item_id TEXT NOT NULL DEFAULT '',
+    name_ar TEXT NOT NULL DEFAULT '',
+    name_en TEXT NOT NULL DEFAULT '',
+    quantity INTEGER NOT NULL DEFAULT 1,
+    unit_price REAL NOT NULL DEFAULT 0,
+    notes TEXT DEFAULT '',
+    line_total REAL NOT NULL DEFAULT 0
+  )`,
+];
+
+const NO_STORE_HEADERS = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+  Pragma: 'no-cache',
+  Expires: '0',
+};
+
+function jsonResponse(
+  data: unknown,
+  status = 200,
+  extraHeaders: Record<string, string> = {}
+): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...extraHeaders,
+    },
+  });
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const clean = hex.trim();
+  const len = Math.floor(clean.length / 2);
+  const buffer = new ArrayBuffer(len);
+  const out = new Uint8Array(buffer);
+  for (let i = 0; i < len; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlDecode(input: string): Uint8Array {
+  const pad = input.length % 4 === 0 ? '' : '='.repeat(4 - (input.length % 4));
+  const b64 = input.replace(/-/g, '+').replace(/_/g, '/') + pad;
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, [
+    'deriveBits',
+  ]);
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt,
+      iterations: PBKDF2_ITERATIONS,
+      hash: 'SHA-256',
+    },
+    key,
+    256
+  );
+  return `pbkdf2$${bytesToHex(salt)}$${bytesToHex(new Uint8Array(bits))}`;
+}
+
+async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  if (!stored) return false;
+  if (!stored.startsWith('pbkdf2$')) return false;
+  const parts = stored.split('$');
+  if (parts.length !== 3) return false;
+  const [, saltHex, hashHex] = parts;
+  if (!saltHex || !hashHex) return false;
+  try {
+    const salt = hexToBytes(saltHex);
+    const expected = hexToBytes(hashHex);
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, [
+      'deriveBits',
+    ]);
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt,
+        iterations: PBKDF2_ITERATIONS,
+        hash: 'SHA-256',
+      },
+      key,
+      expected.length * 8
+    );
+    return timingSafeEqualBytes(new Uint8Array(bits), expected);
+  } catch {
+    return false;
+  }
+}
+
+async function hmacSha256Base64Url(secret: string, data: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(data));
+  return base64UrlEncode(new Uint8Array(sig));
+}
+
+function getCookieValue(request: Request, name: string): string {
+  const header = request.headers.get('Cookie') || '';
+  if (!header) return '';
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return '';
+}
+
+function buildSessionCookie(request: Request, token: string, maxAgeSec: number): string {
+  const isHttps = new URL(request.url).protocol === 'https:';
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSec}`,
+    'SameSite=Lax',
+  ];
+  if (isHttps) {
+    parts.push('Secure');
+  }
+  return parts.join('; ');
+}
+
+function getEnvSeedCredentials(env: CloudflareEnv): { email: string; password: string } {
+  return {
+    email: String(env.ADMIN_EMAIL || env.OWNER_EMAIL || '').trim().toLowerCase(),
+    password: String(env.ADMIN_PASSWORD || env.OWNER_PASSWORD || '').trim(),
+  };
+}
+
+let schemaReadyFor: D1Database | null = null;
+
+async function ensureSchemaAndSeed(env: CloudflareEnv): Promise<D1Database> {
+  const db = env.DB;
+  if (!db) {
+    throw new Error('قاعدة البيانات Cloudflare D1 (الربط: DB) غير مربوطة في إعدادات Pages.');
+  }
+
+  if (schemaReadyFor !== db) {
+    for (const stmt of D1_SCHEMA_STATEMENTS) {
+      await db.prepare(stmt).run();
+    }
+    try {
+      const info = await db.prepare(`PRAGMA table_info(menus)`).all<{ name?: string }>();
+      const hasMenuStatus = (info.results || []).some(
+        (r) => String(r.name || '') === 'menu_status'
+      );
+      if (!hasMenuStatus) {
+        await db.prepare(`ALTER TABLE menus ADD COLUMN menu_status TEXT DEFAULT 'active'`).run();
+      }
+    } catch {
+      // Ignore if column already exists
+    }
+    schemaReadyFor = db;
+  }
+
+  // First-time seed ONLY when `users` and `admins` are completely empty
+  const userCountRow = await db
+    .prepare(`SELECT COUNT(*) AS cnt FROM users`)
+    .first<{ cnt?: number }>();
+  const adminCountRow = await db
+    .prepare(`SELECT COUNT(*) AS cnt FROM admins`)
+    .first<{ cnt?: number }>();
+
+  if (Number(userCountRow?.cnt || 0) === 0 && Number(adminCountRow?.cnt || 0) === 0) {
+    const seed = getEnvSeedCredentials(env);
+    if (seed.email && seed.password) {
+      const hash = await hashPassword(seed.password);
+      await db.batch([
+        db
+          .prepare(
+            `INSERT INTO users (id, email, name, role, password_hash, updated_at)
+             VALUES ('owner-admin', ?, 'Admin', 'owner', ?, CURRENT_TIMESTAMP)`
+          )
+          .bind(seed.email, hash),
+        db
+          .prepare(
+            `INSERT INTO admins (id, email, name, role, password_hash, updated_at)
+             VALUES ('owner-admin', ?, 'Admin', 'owner', ?, CURRENT_TIMESTAMP)`
+          )
+          .bind(seed.email, hash),
+      ]);
+    }
+  }
+
+  return db;
+}
+
+async function getAdminCred(db: D1Database, key: string): Promise<string | null> {
+  const row = await db
+    .prepare(`SELECT value FROM admin_credentials WHERE key = ? LIMIT 1`)
+    .bind(key)
+    .first<{ value?: string | null }>();
+  return row?.value !== undefined && row?.value !== null ? String(row.value) : null;
+}
+
+async function setAdminCred(db: D1Database, key: string, value: string): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO admin_credentials (key, value, updated_at)
+       VALUES (?, ?, CURRENT_TIMESTAMP)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`
+    )
+    .bind(key, value)
+    .run();
+}
+
+async function getSigningSecret(db: D1Database, env: CloudflareEnv): Promise<string> {
+  const envSecret = String(env.SESSION_SECRET || '').trim();
+  if (envSecret) return envSecret;
+  const existing = await getAdminCred(db, 'session_signing_secret');
+  if (existing && existing.length >= 32) return existing;
+  const generated = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+  await setAdminCred(db, 'session_signing_secret', generated);
+  return generated;
+}
+
+async function getSessionVersion(db: D1Database): Promise<number> {
+  const raw = await getAdminCred(db, 'session_version');
+  const parsed = Number(raw || '1');
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 1;
+}
+
+async function bumpSessionVersion(db: D1Database): Promise<number> {
+  const next = (await getSessionVersion(db)) + 1;
+  await setAdminCred(db, 'session_version', String(next));
+  return next;
+}
+
+async function getOwnerAdmin(db: D1Database): Promise<{
+  id: string;
+  email: string;
+  name: string;
+  role: 'owner' | 'admin';
+  passwordHash: string;
+} | null> {
+  const row =
+    (await db
+      .prepare(`SELECT id, email, name, role, password_hash FROM users WHERE role = 'owner' LIMIT 1`)
+      .first<{
+        id?: string;
+        email?: string;
+        name?: string;
+        role?: string;
+        password_hash?: string;
+      }>()) ||
+    (await db
+      .prepare(`SELECT id, email, name, role, password_hash FROM admins WHERE role = 'owner' LIMIT 1`)
+      .first<{
+        id?: string;
+        email?: string;
+        name?: string;
+        role?: string;
+        password_hash?: string;
+      }>());
+  if (!row) return null;
+  return {
+    id: String(row.id || 'owner-admin'),
+    email: String(row.email || '').trim().toLowerCase(),
+    name: String(row.name || 'Admin'),
+    role: row.role === 'admin' ? 'admin' : 'owner',
+    passwordHash: String(row.password_hash || ''),
+  };
+}
+
+async function updateOwnerAdminInPlace(
+  db: D1Database,
+  params: { email: string; name: string; passwordHash: string }
+): Promise<void> {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const safeName = params.name.trim() || 'Admin';
+
+  const existingUser = await db
+    .prepare(`SELECT id FROM users WHERE role = 'owner' LIMIT 1`)
+    .first<{ id?: string }>();
+  const existingAdmin = await db
+    .prepare(`SELECT id FROM admins WHERE role = 'owner' LIMIT 1`)
+    .first<{ id?: string }>();
+
+  const stmts: D1PreparedStatement[] = [];
+
+  if (existingUser?.id) {
+    stmts.push(
+      db
+        .prepare(`DELETE FROM users WHERE lower(email) = ? AND id != ?`)
+        .bind(normalizedEmail, existingUser.id)
+    );
+    stmts.push(
+      db
+        .prepare(
+          `UPDATE users
+           SET email = ?, name = ?, role = 'owner',
+               password_hash = CASE WHEN ? != '' THEN ? ELSE password_hash END,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`
+        )
+        .bind(normalizedEmail, safeName, params.passwordHash, params.passwordHash, existingUser.id)
+    );
+  } else {
+    stmts.push(
+      db
+        .prepare(`INSERT INTO users (id, email, name, role, password_hash, updated_at) VALUES ('owner-admin', ?, ?, 'owner', ?, CURRENT_TIMESTAMP)`)
+        .bind(normalizedEmail, safeName, params.passwordHash)
+    );
+  }
+
+  if (existingAdmin?.id) {
+    stmts.push(
+      db
+        .prepare(`DELETE FROM admins WHERE lower(email) = ? AND id != ?`)
+        .bind(normalizedEmail, existingAdmin.id)
+    );
+    stmts.push(
+      db
+        .prepare(
+          `UPDATE admins
+           SET email = ?, name = ?, role = 'owner',
+               password_hash = CASE WHEN ? != '' THEN ? ELSE password_hash END,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`
+        )
+        .bind(normalizedEmail, safeName, params.passwordHash, params.passwordHash, existingAdmin.id)
+    );
+  } else {
+    stmts.push(
+      db
+        .prepare(`INSERT INTO admins (id, email, name, role, password_hash, updated_at) VALUES ('owner-admin', ?, ?, 'owner', ?, CURRENT_TIMESTAMP)`)
+        .bind(normalizedEmail, safeName, params.passwordHash)
+    );
+  }
+
+  await db.batch(stmts);
+}
+
+async function createSessionToken(
+  db: D1Database,
+  env: CloudflareEnv,
+  owner: { email: string; name: string }
+): Promise<{ token: string; expiresAt: number }> {
+  const secret = await getSigningSecret(db, env);
+  const sv = await getSessionVersion(db);
+  const expiresAt = Date.now() + TOKEN_TTL_MS;
+  const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(8)));
+  const payloadJson = JSON.stringify({
+    role: 'owner',
+    name: owner.name || 'Admin',
+    email: owner.email.toLowerCase(),
+    sv,
+    exp: expiresAt,
+    nonce,
+  });
+  const payload = base64UrlEncode(new TextEncoder().encode(payloadJson));
+  const sig = await hmacSha256Base64Url(secret, payload);
+  return { token: `${payload}.${sig}`, expiresAt };
+}
+
+async function verifySessionToken(
+  db: D1Database,
+  env: CloudflareEnv,
+  token: string
+): Promise<{ valid: boolean; email?: string; name?: string }> {
+  if (!token || !token.includes('.')) return { valid: false };
+  const parts = token.split('.');
+  if (parts.length !== 2) return { valid: false };
+  const [payload, sig] = parts;
+  if (!payload || !sig) return { valid: false };
+  try {
+    const secret = await getSigningSecret(db, env);
+    const expectedSig = await hmacSha256Base64Url(secret, payload);
+    const enc = new TextEncoder();
+    if (!timingSafeEqualBytes(enc.encode(sig), enc.encode(expectedSig))) {
+      return { valid: false };
+    }
+    const decoded = JSON.parse(new TextDecoder().decode(base64UrlDecode(payload))) as {
+      role?: string;
+      exp?: number;
+      email?: string;
+      name?: string;
+      sv?: number;
+    };
+    if (decoded.role !== 'owner' && decoded.role !== 'admin') return { valid: false };
+    if (!decoded.exp || decoded.exp < Date.now()) return { valid: false };
+    const currentVersion = await getSessionVersion(db);
+    if (Number(decoded.sv || 1) !== currentVersion) return { valid: false };
+    const owner = await getOwnerAdmin(db);
+    if (owner?.email && decoded.email && owner.email !== decoded.email.toLowerCase()) {
+      return { valid: false };
+    }
+    return {
+      valid: true,
+      email: owner?.email || decoded.email || '',
+      name: owner?.name || decoded.name || 'Admin',
+    };
+  } catch {
+    return { valid: false };
+  }
+}
+
+async function getBearerOrCookieToken(request: Request): Promise<{
+  bearer: string;
+  cookie: string;
+  candidate: string;
+}> {
+  const authHeader = request.headers.get('Authorization') || '';
+  const m = authHeader.match(/^Bearer\s+(.+)$/i);
+  const bearer = m?.[1]?.trim() || '';
+  const cookie = getCookieValue(request, SESSION_COOKIE_NAME);
+  return { bearer, cookie, candidate: bearer || cookie };
+}
+
+function verifyMutationOrigin(request: Request): boolean {
+  if (request.method === 'GET' || request.method === 'HEAD' || request.method === 'OPTIONS') {
+    return true;
+  }
+  if (request.headers.get('X-Requested-With')) return true;
+  const origin = request.headers.get('Origin') || '';
+  if (!origin) return true;
+  try {
+    return new URL(origin).host.toLowerCase() === new URL(request.url).host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+async function requireAuth(
+  request: Request,
+  db: D1Database,
+  env: CloudflareEnv
+): Promise<Response | null> {
+  const { bearer, cookie } = await getBearerOrCookieToken(request);
+  if (bearer) {
+    const check = await verifySessionToken(db, env, bearer);
+    if (check.valid) return null;
+  }
+  if (cookie) {
+    if (!verifyMutationOrigin(request)) {
+      return jsonResponse({ error: 'Cross-site request rejected' }, 403);
+    }
+    const check = await verifySessionToken(db, env, cookie);
+    if (check.valid) return null;
+  }
+  return jsonResponse({ error: 'Unauthorized: owner access required' }, 401);
+}
+
+async function readJsonBody<T = Record<string, any>>(request: Request): Promise<T> {
+  try {
+    return (await request.json()) as T;
+  } catch {
+    return {} as T;
+  }
+}
+
+async function getSiteSetting(db: D1Database, key: string): Promise<string | null> {
+  const r1 = await db
+    .prepare(`SELECT value FROM site_settings WHERE key = ? LIMIT 1`)
+    .bind(key)
+    .first<{ value?: string | null }>();
+  if (r1?.value !== undefined && r1?.value !== null) return String(r1.value);
+  const r2 = await db
+    .prepare(`SELECT value FROM settings WHERE key = ? LIMIT 1`)
+    .bind(key)
+    .first<{ value?: string | null }>();
+  if (r2?.value !== undefined && r2?.value !== null) return String(r2.value);
+  return null;
+}
+
+async function setSiteSetting(db: D1Database, key: string, value: string): Promise<void> {
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO site_settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`
+      )
+      .bind(key, value),
+    db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`
+      )
+      .bind(key, value),
+  ]);
+}
+
+function resolveMenuStatus(menu: any): 'active' | 'paused' | 'closed' {
+  if (menu?.menuStatus === 'active' || menu?.menuStatus === 'paused' || menu?.menuStatus === 'closed') {
+    return menu.menuStatus;
+  }
+  return menu?.isActive === false ? 'closed' : 'active';
+}
+
+function extractImagesFromMenu(menu: any): Array<Record<string, any>> {
+  const menuId = menu.id || menu.shortCode || 'client-1';
+  const list: Array<Record<string, any>> = [];
+  if (menu.logoPublicId && menu.logo) {
+    list.push({
+      id: `logo-${menuId}`,
+      menu_id: menuId,
+      entity_type: 'avatar',
+      entity_id: menuId,
+      folder: 'avatars',
+      secure_url: menu.logo,
+      public_id: menu.logoPublicId,
+      caption: 'Logo',
+      slot: null,
+    });
+  }
+  if (menu.brandBgImagePublicId && menu.brandBgImage) {
+    list.push({
+      id: `brand-bg-${menuId}`,
+      menu_id: menuId,
+      entity_type: 'brand_bg',
+      entity_id: menuId,
+      folder: 'uploads',
+      secure_url: menu.brandBgImage,
+      public_id: menu.brandBgImagePublicId,
+      caption: 'Brand Background',
+      slot: null,
+    });
+  }
+  if (menu.menuBgImagePublicId && menu.menuBgImage) {
+    list.push({
+      id: `menu-bg-${menuId}`,
+      menu_id: menuId,
+      entity_type: 'menu_bg',
+      entity_id: menuId,
+      folder: 'uploads',
+      secure_url: menu.menuBgImage,
+      public_id: menu.menuBgImagePublicId,
+      caption: 'Menu Background',
+      slot: null,
+    });
+  }
+  for (const cat of menu.categories || []) {
+    for (const item of cat.items || []) {
+      if (item.imagePublicId && item.image) {
+        list.push({
+          id: `prod-${item.id}`,
+          menu_id: menuId,
+          entity_type: 'product',
+          entity_id: item.id,
+          folder: 'products',
+          secure_url: item.image,
+          public_id: item.imagePublicId,
+          caption: item.nameEn || item.nameAr || '',
+          slot: null,
+        });
+      }
+    }
+  }
+  for (const g of menu.galleryPhotos || []) {
+    if (g.publicId && g.image) {
+      list.push({
+        id: `gal-${menuId}-${g.slot}`,
+        menu_id: menuId,
+        entity_type: 'gallery',
+        entity_id: String(g.slot),
+        folder: 'uploads',
+        secure_url: g.image,
+        public_id: g.publicId,
+        caption: g.caption || '',
+        slot: g.slot,
+      });
+    }
+  }
+  return list;
+}
+
+function sanitizeFilename(raw: string): string | null {
+  const parts = String(raw || '').split(/[\\/]/);
+  const base = (parts[parts.length - 1] || '').trim();
+  if (!base || base.length > 160 || base.includes('..')) return null;
+  if (!/^[a-zA-Z0-9._-]+$/.test(base)) return null;
+  const ext = base.split('.').pop()?.toLowerCase() || '';
+  if (!EXT_TO_MIME.has(ext)) return null;
+  return base;
+}
+
+function escapeSqlValue(val: unknown): string {
+  if (val === null || val === undefined) return 'NULL';
+  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'NULL';
+  if (typeof val === 'boolean') return val ? '1' : '0';
+  const str = typeof val === 'object' ? JSON.stringify(val) : String(val);
+  return `'${str.replace(/'/g, "''")}'`;
+}
+
+function splitSqlStatements(sqlText: string): string[] {
+  const statements: string[] = [];
+  let current = '';
+  let i = 0;
+  const len = sqlText.length;
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  while (i < len) {
+    const ch = sqlText[i];
+    const next = i + 1 < len ? sqlText[i + 1] : '';
+
+    if (inLineComment) {
+      if (ch === '\n' || ch === '\r') {
+        inLineComment = false;
+        current += '\n';
+      }
+      i++;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === '-' && next === '-') {
+        inLineComment = true;
+        i += 2;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        i += 2;
+        continue;
+      }
+    }
+    if (ch === "'" && !inDouble) {
+      current += ch;
+      if (inSingle && next === "'") {
+        current += next;
+        i += 2;
+        continue;
+      }
+      inSingle = !inSingle;
+      i++;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      current += ch;
+      if (inDouble && next === '"') {
+        current += next;
+        i += 2;
+        continue;
+      }
+      inDouble = !inDouble;
+      i++;
+      continue;
+    }
+    if (ch === ';' && !inSingle && !inDouble) {
+      const trimmed = current.trim();
+      if (trimmed) statements.push(trimmed);
+      current = '';
+      i++;
+      continue;
+    }
+    current += ch;
+    i++;
+  }
+  const tail = current.trim();
+  if (tail) statements.push(tail);
+  return statements;
+}
+
+export async function onRequest(context: PagesEventContext): Promise<Response> {
+  const { request, env } = context;
+  const url = new URL(request.url);
+  const method = request.method.toUpperCase();
+  const segments = url.pathname
+    .replace(/^\/api\/?/, '')
+    .split('/')
+    .filter(Boolean)
+    .map((s) => decodeURIComponent(s));
+
+  const p0 = segments[0] || '';
+  const p1 = segments[1] || '';
+  const p2 = segments[2] || '';
+
+  // Health check (works even before DB is bound so diagnostics are crystal clear)
+  if (method === 'GET' && p0 === 'health' && !p1) {
+    if (!env.DB) {
+      return jsonResponse({
+        ok: false,
+        dbMode: 'd1',
+        d1Configured: false,
+        r2Configured: Boolean(env.IMAGES),
+        error: 'Cloudflare D1 binding (DB) is missing',
+      });
+    }
+    try {
+      const db = await ensureSchemaAndSeed(env);
+      await db.prepare('SELECT 1 AS ok').first();
+      return jsonResponse({
+        ok: true,
+        dbMode: 'd1',
+        d1Configured: true,
+        r2Configured: Boolean(env.IMAGES),
+      });
+    } catch (err: any) {
+      return jsonResponse(
+        {
+          ok: false,
+          dbMode: 'd1',
+          d1Configured: true,
+          r2Configured: Boolean(env.IMAGES),
+          error: err?.message || 'Cloudflare D1 error',
+        },
+        500
+      );
+    }
+  }
+
+  // Serve R2 media objects publicly (only needs env.IMAGES)
+  if (method === 'GET' && p0 === 'media' && p1 && p2) {
+    const folder = p1.toLowerCase();
+    const filename = sanitizeFilename(p2);
+    if (!ALLOWED_FOLDERS.has(folder) || !filename) {
+      return jsonResponse({ error: 'Invalid media path' }, 400);
+    }
+    if (!env.IMAGES) {
+      return jsonResponse({ error: 'Cloudflare R2 binding (IMAGES) is not configured' }, 503);
+    }
+    const key = `${folder}/${filename}`;
+    const obj = await env.IMAGES.get(key);
+    if (!obj) {
+      return jsonResponse({ error: 'Media not found' }, 404);
+    }
+    const ext = filename.split('.').pop()?.toLowerCase() || '';
+    const contentType =
+      obj.httpMetadata?.contentType || EXT_TO_MIME.get(ext) || 'application/octet-stream';
+    const data = await obj.arrayBuffer();
+    return new Response(data, {
+      status: 200,
+      headers: {
+        'Content-Type': contentType,
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  // Ensure D1 is bound for all database-backed routes
+  let db: D1Database;
+  try {
+    db = await ensureSchemaAndSeed(env);
+  } catch (err: any) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: err?.message || 'قاعدة البيانات Cloudflare D1 (DB) غير مربوطة.',
+      },
+      503,
+      NO_STORE_HEADERS
+    );
+  }
+
+  try {
+    // ── ADMIN AUTH ─────────────────────────────────────────────
+    if (p0 === 'admin') {
+      if (method === 'GET' && p1 === 'status') {
+        const owner = await getOwnerAdmin(db);
+        const { candidate } = await getBearerOrCookieToken(request);
+        const verified = candidate
+          ? await verifySessionToken(db, env, candidate)
+          : { valid: false };
+        return jsonResponse(
+          {
+            configured: Boolean(owner?.passwordHash),
+            envPasswordSet: false,
+            envEmailSet: false,
+            ownerEmailConfigured: Boolean(owner?.email),
+            authenticated: verified.valid,
+            sessionToken: verified.valid ? candidate : undefined,
+            owner: {
+              name: owner?.name || 'Admin',
+              email: owner?.email || '',
+              role: 'owner',
+            },
+          },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      if (method === 'POST' && p1 === 'setup') {
+        const body = await readJsonBody(request);
+        const emailInput = String(body.email || getEnvSeedCredentials(env).email || '')
+          .trim()
+          .toLowerCase();
+        const password = String(body.password || '').trim();
+        const name = String(body.name || 'Admin').trim() || 'Admin';
+        if (!emailInput || !emailInput.includes('@')) {
+          return jsonResponse({ ok: false, error: 'أدخل البريد الإلكتروني بشكل صحيح' }, 400);
+        }
+        if (password.length < 6) {
+          return jsonResponse({ ok: false, error: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل' }, 400);
+        }
+        const countRow = await db
+          .prepare(`SELECT COUNT(*) AS cnt FROM users`)
+          .first<{ cnt?: number }>();
+        const existingOwner = await getOwnerAdmin(db);
+        if (Number(countRow?.cnt || 0) > 0 || existingOwner?.passwordHash) {
+          return jsonResponse({ ok: false, error: 'حساب الأدمن مُعد بالفعل' }, 400);
+        }
+        const hash = await hashPassword(password);
+        await updateOwnerAdminInPlace(db, { email: emailInput, name, passwordHash: hash });
+        await setAdminCred(db, 'admin_password_hash', hash);
+        const ownerProfile = { name, email: emailInput, role: 'owner' as const };
+        const session = await createSessionToken(db, env, ownerProfile);
+        return jsonResponse(
+          { ok: true, ...session, owner: ownerProfile },
+          200,
+          {
+            'Set-Cookie': buildSessionCookie(request, session.token, Math.floor(TOKEN_TTL_MS / 1000)),
+          }
+        );
+      }
+
+      if (method === 'POST' && p1 === 'login') {
+        const body = await readJsonBody(request);
+        const emailInput = String(body.email || '').trim().toLowerCase();
+        const password = String(body.password || '').trim();
+        if (!password) {
+          return jsonResponse({ ok: false, error: 'الإيميل أو الباسورد غلط' }, 400);
+        }
+        const owner = await getOwnerAdmin(db);
+        if (!owner?.email) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: 'لم يتم إعداد حساب الأدمن بعد — تأكد من إضافة ADMIN_EMAIL و ADMIN_PASSWORD في متغيرات Cloudflare',
+            },
+            401
+          );
+        }
+        if (!emailInput || emailInput !== owner.email) {
+          return jsonResponse({ ok: false, error: 'ليس لديك صلاحية مالك الأداة' }, 403);
+        }
+        if (!owner.passwordHash || !(await verifyPassword(password, owner.passwordHash))) {
+          return jsonResponse({ ok: false, error: 'الإيميل أو الباسورد غلط' }, 401);
+        }
+        const ownerProfile = {
+          name: owner.name || 'Admin',
+          email: owner.email,
+          role: 'owner' as const,
+        };
+        const session = await createSessionToken(db, env, ownerProfile);
+        return jsonResponse(
+          { ok: true, ...session, owner: ownerProfile },
+          200,
+          {
+            'Set-Cookie': buildSessionCookie(request, session.token, Math.floor(TOKEN_TTL_MS / 1000)),
+          }
+        );
+      }
+
+      if (method === 'POST' && p1 === 'logout') {
+        return jsonResponse({ ok: true }, 200, {
+          'Set-Cookie': buildSessionCookie(request, '', 0),
+        });
+      }
+
+      if (method === 'POST' && p1 === 'password') {
+        const denied = await requireAuth(request, db, env);
+        if (denied) return denied;
+        const body = await readJsonBody(request);
+        const nextPw = String(body.password || '').trim();
+        if (nextPw.length < 6) {
+          return jsonResponse({ ok: false, error: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل' }, 400);
+        }
+        const owner = await getOwnerAdmin(db);
+        const hash = await hashPassword(nextPw);
+        if (owner?.email) {
+          await updateOwnerAdminInPlace(db, {
+            email: owner.email,
+            name: owner.name || 'Admin',
+            passwordHash: hash,
+          });
+        }
+        await setAdminCred(db, 'admin_password_hash', hash);
+        await bumpSessionVersion(db);
+        return jsonResponse({ ok: true, loggedOut: true }, 200, {
+          'Set-Cookie': buildSessionCookie(request, '', 0),
+        });
+      }
+
+      if (method === 'POST' && p1 === 'account') {
+        const denied = await requireAuth(request, db, env);
+        if (denied) return denied;
+        const body = await readJsonBody(request);
+        const currentPassword = String(body.currentPassword || '').trim();
+        const newEmailRaw = String(body.newEmail || '').trim().toLowerCase();
+        const newPassword = String(body.newPassword || '').trim();
+        const confirmPassword = String(body.confirmPassword || '').trim();
+
+        if (!currentPassword) {
+          return jsonResponse({ ok: false, error: 'لازم تكتب الباسورد الحالي للتأكيد' }, 400);
+        }
+        const owner = await getOwnerAdmin(db);
+        if (!owner?.email || !owner.passwordHash) {
+          return jsonResponse({ ok: false, error: 'تعذر العثور على حساب الأدمن الحالي' }, 400);
+        }
+        if (!(await verifyPassword(currentPassword, owner.passwordHash))) {
+          return jsonResponse({ ok: false, error: 'الباسورد الحالي غلط' }, 400);
+        }
+        const emailChanged = Boolean(newEmailRaw) && newEmailRaw !== owner.email;
+        if (newEmailRaw && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmailRaw)) {
+          return jsonResponse({ ok: false, error: 'الإيميل الجديد غير صالح' }, 400);
+        }
+        if (newPassword) {
+          if (newPassword.length < 6) {
+            return jsonResponse({ ok: false, error: 'الباسورد الجديد لازم يكون 6 أحرف على الأقل' }, 400);
+          }
+          if (confirmPassword !== newPassword) {
+            return jsonResponse({ ok: false, error: 'تأكيد الباسورد الجديد مش مطابق' }, 400);
+          }
+        }
+        if (!emailChanged && !newPassword) {
+          return jsonResponse({ ok: false, error: 'اكتب إيميل جديد أو باسورد جديد للتعديل' }, 400);
+        }
+
+        const nextEmail = emailChanged ? newEmailRaw : owner.email;
+        const nextHash = newPassword ? await hashPassword(newPassword) : owner.passwordHash;
+        await updateOwnerAdminInPlace(db, {
+          email: nextEmail,
+          name: owner.name || 'Admin',
+          passwordHash: nextHash,
+        });
+        await setAdminCred(db, 'admin_password_hash', nextHash);
+        await bumpSessionVersion(db);
+        return jsonResponse({ ok: true, email: nextEmail, loggedOut: true }, 200, {
+          'Set-Cookie': buildSessionCookie(request, '', 0),
+        });
+      }
+    }
+
+    // ── R2 MEDIA UPLOAD / DELETE ───────────────────────────────
+    if (method === 'POST' && p0 === 'media' && p1 === 'upload') {
+      const denied = await requireAuth(request, db, env);
+      if (denied) return denied;
+      if (!env.IMAGES) {
+        return jsonResponse(
+          { ok: false, error: 'حاوية Cloudflare R2 (الربط: IMAGES) غير مربوطة في إعدادات Pages.' },
+          503
+        );
+      }
+      const body = await readJsonBody(request);
+      const dataUrl = String(body.dataUrl || '').trim();
+      const folder = String(body.folder || 'uploads').trim().toLowerCase();
+      const filenameHint = String(body.filename || 'media').trim();
+      const explicitMime = String(body.contentType || '').trim().toLowerCase();
+
+      if (!ALLOWED_FOLDERS.has(folder)) {
+        return jsonResponse({ ok: false, error: 'Invalid media folder' }, 400);
+      }
+      const match = dataUrl.match(/^data:([a-zA-Z0-9/+.-]+);base64,(.+)$/s);
+      if (!match) {
+        return jsonResponse({ ok: false, error: 'Invalid base64 data URL' }, 400);
+      }
+      const mimeType = explicitMime || match[1].toLowerCase();
+      const ext = ALLOWED_MIME_EXT.get(mimeType);
+      if (!ext) {
+        return jsonResponse({ ok: false, error: `Unsupported file type: ${mimeType}` }, 400);
+      }
+      const bytes = base64ToBytes(match[2]);
+      const isVideo = mimeType.startsWith('video/');
+      const maxBytes = isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+      if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: isVideo
+              ? 'Video exceeds maximum allowed size (25MB)'
+              : 'Image exceeds maximum allowed size (10MB)',
+          },
+          400
+        );
+      }
+      const stem = filenameHint
+        .replace(/\.[^.]+$/, '')
+        .replace(/[^a-zA-Z0-9_-]/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 40) || 'media';
+      const randHex = bytesToHex(crypto.getRandomValues(new Uint8Array(6)));
+      const key = `${folder}/${stem}-${Date.now()}-${randHex}.${ext}`;
+      const contentType = mimeType === 'image/jpg' ? 'image/jpeg' : mimeType;
+
+      await env.IMAGES.put(key, bytes, {
+        httpMetadata: {
+          contentType,
+          cacheControl: 'public, max-age=31536000, immutable',
+        },
+      });
+      const mediaUrl = `/api/media/${key}`;
+      return jsonResponse({
+        ok: true,
+        secure_url: mediaUrl,
+        optimized_url: mediaUrl,
+        public_id: key,
+        folder,
+        bytes: bytes.byteLength,
+        contentType,
+        storage: 'r2',
+      });
+    }
+
+    if (method === 'POST' && p0 === 'images' && p1 === 'delete') {
+      const denied = await requireAuth(request, db, env);
+      if (denied) return denied;
+      const body = await readJsonBody(request);
+      const publicId = String(body.public_id || body.publicId || '').trim();
+      if (!publicId) return jsonResponse({ error: 'public_id is required' }, 400);
+      const res = await db.prepare(`DELETE FROM images WHERE public_id = ?`).bind(publicId).run();
+      let r2Deleted = false;
+      if (env.IMAGES) {
+        const parts = publicId.split('/');
+        if (parts.length === 2 && ALLOWED_FOLDERS.has(parts[0]) && sanitizeFilename(parts[1])) {
+          await env.IMAGES.delete(`${parts[0]}/${sanitizeFilename(parts[1])}`);
+          r2Deleted = true;
+        }
+      }
+      return jsonResponse({
+        ok: true,
+        dbDeleted: Number(res.meta?.changes || 0) > 0,
+        r2Deleted,
+      });
+    }
+
+    // ── MENUS ──────────────────────────────────────────────────
+    if (p0 === 'menus') {
+      // GET /api/menus (admin list)
+      if (method === 'GET' && !p1) {
+        const denied = await requireAuth(request, db, env);
+        if (denied) return denied;
+        const res = await db
+          .prepare(`SELECT * FROM menus ORDER BY updated_at DESC`)
+          .all<Record<string, unknown>>();
+        const menus: any[] = [];
+        const trashed: Array<{ menu: any; deletedAt: number }> = [];
+        const now = Date.now();
+        const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+        for (const row of res.results || []) {
+          let parsed: any = null;
+          if (row.menu_data_json) {
+            try {
+              parsed = JSON.parse(String(row.menu_data_json));
+            } catch {
+              parsed = null;
+            }
+          }
+          const resolvedStatus =
+            parsed?.menuStatus ||
+            row.menu_status ||
+            (Number(row.is_active ?? 1) === 0 ? 'closed' : 'active');
+          const hydrated = parsed
+            ? { ...parsed, menuStatus: resolvedStatus, isActive: resolvedStatus === 'active' }
+            : {
+                id: String(row.id),
+                shortCode: String(row.short_code),
+                restaurantNameAr: String(row.restaurant_name_ar || ''),
+                restaurantNameEn: String(row.restaurant_name_en || ''),
+                phone: String(row.phone || ''),
+                whatsappPhone: String(row.whatsapp_phone || ''),
+                logo: String(row.logo_url || ''),
+                theme: String(row.theme || 'black-gold'),
+                menuStatus: resolvedStatus,
+                isActive: resolvedStatus === 'active',
+                categories: [],
+              };
+          const deletedAt = row.deleted_at ? Number(row.deleted_at) : null;
+          if (deletedAt) {
+            if (now - deletedAt < sevenDaysMs) trashed.push({ menu: hydrated, deletedAt });
+          } else {
+            menus.push(hydrated);
+          }
+        }
+        return jsonResponse({ menus, trashed }, 200, NO_STORE_HEADERS);
+      }
+
+      // POST /api/menus/trash
+      if (method === 'POST' && p1 === 'trash') {
+        const denied = await requireAuth(request, db, env);
+        if (denied) return denied;
+        const body = await readJsonBody(request);
+        const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+        if (ids.length > 0) {
+          const now = Date.now();
+          await db.batch(
+            ids.map((id) =>
+              db
+                .prepare(
+                  `UPDATE menus SET deleted_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? OR short_code = ?`
+                )
+                .bind(now, id, id)
+            )
+          );
+        }
+        return jsonResponse({ ok: true });
+      }
+
+      // GET /api/menus/:code (public customer view)
+      if (method === 'GET' && p1 && !p2) {
+        const row = await db
+          .prepare(
+            `SELECT menu_data_json, menu_status, is_active FROM menus WHERE short_code = ? AND deleted_at IS NULL LIMIT 1`
+          )
+          .bind(p1)
+          .first<{ menu_data_json?: string | null; menu_status?: string | null; is_active?: number | null }>();
+        if (!row?.menu_data_json) {
+          return jsonResponse({ error: 'Menu not found' }, 404, NO_STORE_HEADERS);
+        }
+        const parsed = JSON.parse(String(row.menu_data_json));
+        const resolvedStatus =
+          row.menu_status === 'active' || row.menu_status === 'paused' || row.menu_status === 'closed'
+            ? row.menu_status
+            : resolveMenuStatus({ ...parsed, isActive: Number(row.is_active ?? 1) === 1 });
+        return jsonResponse(
+          { menu: { ...parsed, menuStatus: resolvedStatus, isActive: resolvedStatus === 'active' } },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      // PATCH /api/menus/:id/status
+      if (method === 'PATCH' && p1 && p2 === 'status') {
+        const denied = await requireAuth(request, db, env);
+        if (denied) return denied;
+        const body = await readJsonBody(request);
+        const statusRaw = String(body.menuStatus || '').trim();
+        if (statusRaw !== 'active' && statusRaw !== 'paused' && statusRaw !== 'closed') {
+          return jsonResponse({ error: 'Invalid menuStatus' }, 400);
+        }
+        const row = await db
+          .prepare(`SELECT id, menu_data_json FROM menus WHERE id = ? OR short_code = ? LIMIT 1`)
+          .bind(p1, p1)
+          .first<{ id?: string; menu_data_json?: string | null }>();
+        if (!row?.id) return jsonResponse({ error: 'Menu not found' }, 404);
+        const parsed = row.menu_data_json ? JSON.parse(String(row.menu_data_json)) : {};
+        const updated = { ...parsed, id: String(row.id), menuStatus: statusRaw, isActive: statusRaw === 'active' };
+        await db
+          .prepare(
+            `UPDATE menus SET menu_status = ?, is_active = ?, menu_data_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+          )
+          .bind(statusRaw, statusRaw === 'active' ? 1 : 0, JSON.stringify(updated), String(row.id))
+          .run();
+        return jsonResponse(
+          { ok: true, menuStatus: statusRaw, isActive: statusRaw === 'active', menu: updated },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      // POST /api/menus/:id/restore
+      if (method === 'POST' && p1 && p2 === 'restore') {
+        const denied = await requireAuth(request, db, env);
+        if (denied) return denied;
+        await db
+          .prepare(`UPDATE menus SET deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? OR short_code = ?`)
+          .bind(p1, p1)
+          .run();
+        return jsonResponse({ ok: true });
+      }
+
+      // DELETE /api/menus/:id
+      if (method === 'DELETE' && p1 && !p2) {
+        const denied = await requireAuth(request, db, env);
+        if (denied) return denied;
+        await db.batch([
+          db.prepare(`DELETE FROM products WHERE menu_id = ?`).bind(p1),
+          db.prepare(`DELETE FROM menu_items WHERE menu_id = ?`).bind(p1),
+          db.prepare(`DELETE FROM categories WHERE menu_id = ?`).bind(p1),
+          db.prepare(`DELETE FROM branches WHERE menu_id = ?`).bind(p1),
+          db.prepare(`DELETE FROM social_links WHERE menu_id = ?`).bind(p1),
+          db.prepare(`DELETE FROM images WHERE menu_id = ?`).bind(p1),
+          db.prepare(`DELETE FROM menus WHERE id = ? OR short_code = ?`).bind(p1, p1),
+        ]);
+        return jsonResponse({ ok: true });
+      }
+
+      // POST /api/menus or PUT /api/menus/:id
+      if ((method === 'POST' && !p1) || (method === 'PUT' && p1 && !p2)) {
+        const denied = await requireAuth(request, db, env);
+        if (denied) return denied;
+        const body = await readJsonBody(request);
+        const menuId = p1 || body.id || body.shortCode || `client-${Date.now()}`;
+        const shortCode = body.shortCode || menuId;
+        const status = resolveMenuStatus(body);
+        const normalized: Record<string, any> = {
+          ...body,
+          id: menuId,
+          shortCode,
+          menuStatus: status,
+          isActive: status === 'active',
+        };
+        const stmts: D1PreparedStatement[] = [
+          db
+            .prepare(
+              `INSERT INTO menus (
+                id, short_code, restaurant_type, restaurant_name_ar, restaurant_name_en,
+                menu_language_mode, phone, whatsapp_phone, phone2, phone3, phone4,
+                address_ar, address_en, welcome_ar, welcome_en, show_welcome_phrase,
+                open_time, close_time, has_delivery, has_takeaway, has_dine_in,
+                min_order, delivery_fee, logo_url, logo_public_id, keep_original_logo,
+                brand_bg_image_url, brand_bg_image_public_id,
+                menu_bg_mode, menu_bg_image_url, menu_bg_image_public_id, menu_bg_color,
+                theme, template_id, template_settings,
+                allow_customer_color_choice, show_qr_code, custom_domain,
+                is_active, menu_status, deleted_at, menu_data_json, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, CURRENT_TIMESTAMP)
+              ON CONFLICT(id) DO UPDATE SET
+                short_code = excluded.short_code,
+                restaurant_type = excluded.restaurant_type,
+                restaurant_name_ar = excluded.restaurant_name_ar,
+                restaurant_name_en = excluded.restaurant_name_en,
+                menu_language_mode = excluded.menu_language_mode,
+                phone = excluded.phone,
+                whatsapp_phone = excluded.whatsapp_phone,
+                phone2 = excluded.phone2,
+                phone3 = excluded.phone3,
+                phone4 = excluded.phone4,
+                address_ar = excluded.address_ar,
+                address_en = excluded.address_en,
+                welcome_ar = excluded.welcome_ar,
+                welcome_en = excluded.welcome_en,
+                show_welcome_phrase = excluded.show_welcome_phrase,
+                open_time = excluded.open_time,
+                close_time = excluded.close_time,
+                has_delivery = excluded.has_delivery,
+                has_takeaway = excluded.has_takeaway,
+                has_dine_in = excluded.has_dine_in,
+                min_order = excluded.min_order,
+                delivery_fee = excluded.delivery_fee,
+                logo_url = excluded.logo_url,
+                logo_public_id = excluded.logo_public_id,
+                keep_original_logo = excluded.keep_original_logo,
+                brand_bg_image_url = excluded.brand_bg_image_url,
+                brand_bg_image_public_id = excluded.brand_bg_image_public_id,
+                menu_bg_mode = excluded.menu_bg_mode,
+                menu_bg_image_url = excluded.menu_bg_image_url,
+                menu_bg_image_public_id = excluded.menu_bg_image_public_id,
+                menu_bg_color = excluded.menu_bg_color,
+                theme = excluded.theme,
+                template_id = excluded.template_id,
+                template_settings = excluded.template_settings,
+                allow_customer_color_choice = excluded.allow_customer_color_choice,
+                show_qr_code = excluded.show_qr_code,
+                custom_domain = excluded.custom_domain,
+                is_active = excluded.is_active,
+                menu_status = excluded.menu_status,
+                deleted_at = NULL,
+                menu_data_json = excluded.menu_data_json,
+                updated_at = CURRENT_TIMESTAMP`
+            )
+            .bind(
+              menuId,
+              shortCode,
+              normalized.restaurantType || 'restaurant',
+              normalized.restaurantNameAr || '',
+              normalized.restaurantNameEn || '',
+              normalized.menuLanguageMode || 'both',
+              normalized.phone || '',
+              normalized.whatsappPhone || '',
+              normalized.phone2 || '',
+              normalized.phone3 || '',
+              normalized.phone4 || '',
+              normalized.addressAr || '',
+              normalized.addressEn || '',
+              normalized.welcomeAr || '',
+              normalized.welcomeEn || '',
+              normalized.showWelcomePhrase !== false ? 1 : 0,
+              normalized.openTime || '',
+              normalized.closeTime || '',
+              normalized.hasDelivery ? 1 : 0,
+              normalized.hasTakeaway ? 1 : 0,
+              normalized.hasDineIn ? 1 : 0,
+              Number(normalized.minOrder || 0),
+              Number(normalized.deliveryFee || 0),
+              normalized.logo || '',
+              normalized.logoPublicId || '',
+              normalized.keepOriginalLogo !== false ? 1 : 0,
+              normalized.brandBgImage || '',
+              normalized.brandBgImagePublicId || '',
+              normalized.menuBgMode || 'solid',
+              normalized.menuBgImage || '',
+              normalized.menuBgImagePublicId || '',
+              normalized.menuBgColor || '',
+              normalized.theme || 'black-gold',
+              normalized.templateId || '',
+              normalized.templateSettings ? JSON.stringify(normalized.templateSettings) : null,
+              normalized.allowCustomerColorChoice ? 1 : 0,
+              normalized.showQrCode ? 1 : 0,
+              normalized.customDomain || '',
+              normalized.isActive ? 1 : 0,
+              status,
+              JSON.stringify(normalized)
+            ),
+          db.prepare(`DELETE FROM products WHERE menu_id = ?`).bind(menuId),
+          db.prepare(`DELETE FROM menu_items WHERE menu_id = ?`).bind(menuId),
+          db.prepare(`DELETE FROM categories WHERE menu_id = ?`).bind(menuId),
+          db.prepare(`DELETE FROM branches WHERE menu_id = ?`).bind(menuId),
+          db.prepare(`DELETE FROM images WHERE menu_id = ?`).bind(menuId),
+        ];
+
+        const categories = normalized.categories || [];
+        for (let ci = 0; ci < categories.length; ci++) {
+          const cat = categories[ci];
+          const catDbId = `${menuId}::${cat.id}`;
+          stmts.push(
+            db
+              .prepare(`INSERT INTO categories (id, menu_id, name_ar, name_en, sort_order) VALUES (?, ?, ?, ?, ?)`)
+              .bind(catDbId, menuId, cat.nameAr || '', cat.nameEn || '', ci)
+          );
+          const items = cat.items || [];
+          for (let ii = 0; ii < items.length; ii++) {
+            const it = items[ii];
+            const args = [
+              `${menuId}::${it.id}`,
+              menuId,
+              catDbId,
+              it.nameAr || '',
+              it.nameEn || '',
+              it.descAr || '',
+              it.descEn || '',
+              Number(it.price || 0),
+              it.oldPrice !== undefined ? Number(it.oldPrice) : null,
+              it.image || '',
+              it.imagePublicId || '',
+              it.isBestSeller ? 1 : 0,
+              it.isOffer ? 1 : 0,
+              it.isAvailable !== false ? 1 : 0,
+              it.isEnhanced ? 1 : 0,
+              ii,
+            ];
+            stmts.push(
+              db
+                .prepare(`INSERT INTO products (id, menu_id, category_id, name_ar, name_en, desc_ar, desc_en, price, old_price, image_url, image_public_id, is_best_seller, is_offer, is_available, is_enhanced, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+                .bind(...args)
+            );
+            stmts.push(
+              db
+                .prepare(`INSERT INTO menu_items (id, menu_id, category_id, name_ar, name_en, desc_ar, desc_en, price, old_price, image_url, image_public_id, is_best_seller, is_offer, is_available, is_enhanced, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+                .bind(...args)
+            );
+          }
+        }
+
+        const branches = normalized.branches || [];
+        for (let bi = 0; bi < branches.length; bi++) {
+          const b = branches[bi];
+          stmts.push(
+            db
+              .prepare(`INSERT INTO branches (id, menu_id, name_ar, name_en, address_ar, address_en, phone, whatsapp, working_hours, google_maps_url, google_maps_embed_url, google_reviews_url, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+              .bind(
+                `${menuId}::${b.id}`,
+                menuId,
+                b.nameAr || '',
+                b.nameEn || '',
+                b.addressAr || '',
+                b.addressEn || '',
+                b.phone || '',
+                b.whatsapp || '',
+                b.workingHours || '',
+                b.googleMapsUrl || '',
+                b.googleMapsEmbedUrl || '',
+                b.googleReviewsUrl || '',
+                bi
+              )
+          );
+        }
+
+        const s = normalized.socialLinks || {};
+        stmts.push(
+          db
+            .prepare(
+              `INSERT INTO social_links (menu_id, phone, show_phone, whatsapp_number, whatsapp_link, show_whatsapp, instagram_link, show_instagram, tiktok_link, show_tiktok, facebook_link, show_facebook, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(menu_id) DO UPDATE SET
+                 phone = excluded.phone, show_phone = excluded.show_phone,
+                 whatsapp_number = excluded.whatsapp_number, whatsapp_link = excluded.whatsapp_link,
+                 show_whatsapp = excluded.show_whatsapp, instagram_link = excluded.instagram_link,
+                 show_instagram = excluded.show_instagram, tiktok_link = excluded.tiktok_link,
+                 show_tiktok = excluded.show_tiktok, facebook_link = excluded.facebook_link,
+                 show_facebook = excluded.show_facebook, updated_at = CURRENT_TIMESTAMP`
+            )
+            .bind(
+              menuId,
+              s.phone ?? normalized.phone ?? '',
+              s.showPhone !== false ? 1 : 0,
+              s.whatsappNumber ?? normalized.whatsappPhone ?? '',
+              s.whatsappLink ?? '',
+              s.showWhatsapp !== false ? 1 : 0,
+              s.instagramLink ?? '',
+              s.showInstagram !== false ? 1 : 0,
+              s.tiktokLink ?? '',
+              s.showTiktok !== false ? 1 : 0,
+              s.facebookLink ?? '',
+              s.showFacebook !== false ? 1 : 0
+            )
+        );
+
+        for (const img of extractImagesFromMenu(normalized)) {
+          stmts.push(
+            db
+              .prepare(`INSERT INTO images (id, menu_id, entity_type, entity_id, folder, secure_url, public_id, caption, slot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+              .bind(img.id, img.menu_id, img.entity_type, img.entity_id, img.folder, img.secure_url, img.public_id, img.caption, img.slot)
+          );
+        }
+
+        await db.batch(stmts);
+        return jsonResponse({ ok: true, menu: normalized });
+      }
+    }
+
+    // ── TEMPLATE SETTINGS ──────────────────────────────────────
+    if (p0 === 'templates') {
+      if (method === 'GET' && p1 === 'settings') {
+        const res = await db.prepare(`SELECT * FROM template_settings`).all<Record<string, unknown>>();
+        const settings: Record<string, any> = {};
+        for (const row of res.results || []) {
+          settings[String(row.template_id)] = {
+            template_id: String(row.template_id),
+            colors: JSON.parse(String(row.colors || '{}')),
+            fonts: JSON.parse(String(row.fonts || '{}')),
+            design: JSON.parse(String(row.design || '{}')),
+            layout_order: JSON.parse(String(row.layout_order || '[]')),
+            backgrounds: JSON.parse(String(row.backgrounds || '{}')),
+            updated_at: row.updated_at ? String(row.updated_at) : undefined,
+          };
+        }
+        return jsonResponse({ settings });
+      }
+      if (method === 'PUT' && p1 && p2 === 'settings') {
+        const denied = await requireAuth(request, db, env);
+        if (denied) return denied;
+        const body = await readJsonBody(request);
+        const payload = {
+          template_id: p1,
+          colors: body.colors || {},
+          fonts: body.fonts || {},
+          design: body.design || {},
+          layout_order: body.layout_order || [],
+          backgrounds: body.backgrounds || {},
+          updated_at: new Date().toISOString(),
+        };
+        await db
+          .prepare(
+            `INSERT INTO template_settings (template_id, colors, fonts, design, layout_order, backgrounds, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             ON CONFLICT(template_id) DO UPDATE SET
+               colors = excluded.colors, fonts = excluded.fonts, design = excluded.design,
+               layout_order = excluded.layout_order, backgrounds = excluded.backgrounds,
+               updated_at = CURRENT_TIMESTAMP`
+          )
+          .bind(
+            p1,
+            JSON.stringify(payload.colors),
+            JSON.stringify(payload.fonts),
+            JSON.stringify(payload.design),
+            JSON.stringify(payload.layout_order),
+            JSON.stringify(payload.backgrounds)
+          )
+          .run();
+        return jsonResponse({ ok: true, settings: payload });
+      }
+    }
+
+    // ── ANALYTICS ──────────────────────────────────────────────
+    if (p0 === 'analytics' && p1) {
+      const safeKey = p1.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+      const loadSummary = async () => {
+        const raw = await getSiteSetting(db, `analytics:${safeKey}`);
+        if (!raw) {
+          return {
+            menuKey: p1,
+            totalViews: 0,
+            totalItemClicks: 0,
+            itemClicks: {} as Record<string, any>,
+            dailyViews: {} as Record<string, number>,
+            updatedAt: new Date().toISOString(),
+          };
+        }
+        try {
+          const parsed = JSON.parse(raw);
+          return {
+            menuKey: p1,
+            totalViews: Number(parsed.totalViews || 0),
+            totalItemClicks: Number(parsed.totalItemClicks || 0),
+            itemClicks: parsed.itemClicks || {},
+            dailyViews: parsed.dailyViews || {},
+            updatedAt: parsed.updatedAt || new Date().toISOString(),
+          };
+        } catch {
+          return {
+            menuKey: p1,
+            totalViews: 0,
+            totalItemClicks: 0,
+            itemClicks: {},
+            dailyViews: {},
+            updatedAt: new Date().toISOString(),
+          };
+        }
+      };
+
+      if (method === 'POST' && p2 === 'view') {
+        const current = await loadSummary();
+        const today = new Date().toISOString().slice(0, 10);
+        current.totalViews += 1;
+        current.dailyViews[today] = Number(current.dailyViews[today] || 0) + 1;
+        current.updatedAt = new Date().toISOString();
+        await setSiteSetting(db, `analytics:${safeKey}`, JSON.stringify(current));
+        return jsonResponse({ ok: true, summary: current });
+      }
+
+      if (method === 'POST' && p2 === 'item-click') {
+        const body = await readJsonBody(request);
+        const itemId = String(body.itemId || '').trim();
+        if (!itemId) return jsonResponse({ error: 'itemId is required' }, 400);
+        const current = await loadSummary();
+        const existing = current.itemClicks[itemId] || {
+          itemId,
+          nameAr: String(body.nameAr || ''),
+          nameEn: String(body.nameEn || ''),
+          clicks: 0,
+        };
+        existing.clicks += 1;
+        if (body.nameAr) existing.nameAr = String(body.nameAr);
+        if (body.nameEn) existing.nameEn = String(body.nameEn);
+        current.itemClicks[itemId] = existing;
+        current.totalItemClicks += 1;
+        current.updatedAt = new Date().toISOString();
+        await setSiteSetting(db, `analytics:${safeKey}`, JSON.stringify(current));
+        return jsonResponse({ ok: true, summary: current });
+      }
+
+      if (method === 'GET' && !p2) {
+        const denied = await requireAuth(request, db, env);
+        if (denied) return denied;
+        const summary = await loadSummary();
+        return jsonResponse({ ok: true, summary }, 200, NO_STORE_HEADERS);
+      }
+    }
+
+    // ── ORDERS ─────────────────────────────────────────────────
+    if (p0 === 'orders') {
+      if (method === 'POST' && !p1) {
+        const body = await readJsonBody(request);
+        const customerName = String(body.customerName || '').trim();
+        const customerPhone = String(body.customerPhone || '').trim();
+        const customerAddress = String(body.customerAddress || '').trim();
+        const orderType = body.orderType === 'pickup' ? 'pickup' : 'delivery';
+        const paymentMethod =
+          body.paymentMethod === 'vodafone_cash' || body.paymentMethod === 'instapay'
+            ? body.paymentMethod
+            : 'cash';
+        const rawItems = Array.isArray(body.items) ? body.items : [];
+        if (!customerName || !customerPhone) {
+          return jsonResponse({ ok: false, error: 'Customer name and phone are required' }, 400);
+        }
+        if (orderType === 'delivery' && !customerAddress) {
+          return jsonResponse({ ok: false, error: 'Delivery address is required' }, 400);
+        }
+        if (rawItems.length === 0) {
+          return jsonResponse({ ok: false, error: 'Cart cannot be empty' }, 400);
+        }
+        const items = rawItems.map((it: any) => {
+          const qty = Math.max(1, Math.min(99, Math.round(Number(it?.quantity || 1))));
+          const price = Math.max(0, Number(it?.unitPrice || 0));
+          return {
+            itemId: String(it?.itemId || ''),
+            nameAr: String(it?.nameAr || ''),
+            nameEn: String(it?.nameEn || ''),
+            quantity: qty,
+            unitPrice: price,
+            notes: typeof it?.notes === 'string' ? it.notes.trim().slice(0, 200) : '',
+            lineTotal: Math.round(qty * price * 100) / 100,
+          };
+        });
+        const subtotal = items.reduce((sum: number, it: any) => sum + it.lineTotal, 0);
+        const deliveryFee =
+          orderType === 'delivery' ? Math.max(0, Number(body.deliveryFee || 0)) : 0;
+        const total = Math.round((subtotal + deliveryFee) * 100) / 100;
+        const now = new Date().toISOString();
+        const orderId = `ord-${Date.now()}-${bytesToHex(crypto.getRandomValues(new Uint8Array(2)))}`;
+        const orderNumber = `ORD-${Date.now().toString().slice(-6)}`;
+        const waUrl = String(body.whatsappUrl || '').trim();
+        const safeWaUrl =
+          waUrl.startsWith('https://wa.me/') || waUrl.startsWith('https://api.whatsapp.com/')
+            ? waUrl
+            : '';
+
+        const order = {
+          id: orderId,
+          orderNumber,
+          menuId: String(body.menuId || body.shortCode || 'menu'),
+          shortCode: String(body.shortCode || body.menuId || 'menu'),
+          restaurantName: String(body.restaurantName || 'Restaurant'),
+          customerName: customerName.slice(0, 120),
+          customerPhone: customerPhone.slice(0, 40),
+          customerAddress: customerAddress.slice(0, 300),
+          orderType,
+          paymentMethod,
+          notes: String(body.notes || '').trim().slice(0, 400),
+          subtotal,
+          deliveryFee,
+          total,
+          status: 'new',
+          items,
+          whatsappUrl: safeWaUrl,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        const stmts: D1PreparedStatement[] = [
+          db
+            .prepare(
+              `INSERT INTO orders (
+                id, order_number, menu_id, short_code, restaurant_name,
+                customer_name, customer_phone, customer_address,
+                order_type, payment_method, notes, subtotal, delivery_fee, total,
+                status, items_json, whatsapp_url, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              order.id, order.orderNumber, order.menuId, order.shortCode, order.restaurantName,
+              order.customerName, order.customerPhone, order.customerAddress,
+              order.orderType, order.paymentMethod, order.notes, order.subtotal,
+              order.deliveryFee, order.total, order.status, JSON.stringify(order.items),
+              order.whatsappUrl, order.createdAt, order.updatedAt
+            ),
+        ];
+        items.forEach((it: any, i: number) => {
+          stmts.push(
+            db
+              .prepare(
+                `INSERT INTO order_items (id, order_id, item_id, name_ar, name_en, quantity, unit_price, notes, line_total)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              )
+              .bind(`${order.id}::${i + 1}`, order.id, it.itemId, it.nameAr, it.nameEn, it.quantity, it.unitPrice, it.notes, it.lineTotal)
+          );
+        });
+        await db.batch(stmts);
+        return jsonResponse({ ok: true, order });
+      }
+
+      if (method === 'GET' && !p1) {
+        const denied = await requireAuth(request, db, env);
+        if (denied) return denied;
+        const res = await db
+          .prepare(`SELECT * FROM orders ORDER BY created_at DESC LIMIT 300`)
+          .all<Record<string, unknown>>();
+        const orders = (res.results || []).map((row) => {
+          let items: any[] = [];
+          try {
+            items = JSON.parse(String(row.items_json || '[]'));
+          } catch {
+            items = [];
+          }
+          return {
+            id: String(row.id || ''),
+            orderNumber: String(row.order_number || ''),
+            menuId: String(row.menu_id || ''),
+            shortCode: String(row.short_code || ''),
+            restaurantName: String(row.restaurant_name || ''),
+            customerName: String(row.customer_name || ''),
+            customerPhone: String(row.customer_phone || ''),
+            customerAddress: String(row.customer_address || ''),
+            orderType: row.order_type === 'pickup' ? 'pickup' : 'delivery',
+            paymentMethod:
+              row.payment_method === 'vodafone_cash' || row.payment_method === 'instapay'
+                ? row.payment_method
+                : 'cash',
+            notes: String(row.notes || ''),
+            subtotal: Number(row.subtotal || 0),
+            deliveryFee: Number(row.delivery_fee || 0),
+            total: Number(row.total || 0),
+            status: String(row.status || 'new'),
+            items: Array.isArray(items) ? items : [],
+            whatsappUrl: String(row.whatsapp_url || ''),
+            createdAt: String(row.created_at || ''),
+            updatedAt: String(row.updated_at || ''),
+          };
+        });
+        return jsonResponse({ ok: true, orders }, 200, NO_STORE_HEADERS);
+      }
+
+      if (method === 'PATCH' && p1 && p2 === 'status') {
+        const denied = await requireAuth(request, db, env);
+        if (denied) return denied;
+        const body = await readJsonBody(request);
+        const status = String(body.status || '').trim();
+        if (!['new', 'confirmed', 'preparing', 'delivered', 'cancelled'].includes(status)) {
+          return jsonResponse({ ok: false, error: 'Invalid order status' }, 400);
+        }
+        const res = await db
+          .prepare(`UPDATE orders SET status = ?, updated_at = ? WHERE id = ? OR order_number = ?`)
+          .bind(status, new Date().toISOString(), p1, p1)
+          .run();
+        if (Number(res.meta?.changes || 0) === 0) {
+          return jsonResponse({ ok: false, error: 'Order not found' }, 404);
+        }
+        return jsonResponse({ ok: true, status }, 200, NO_STORE_HEADERS);
+      }
+    }
+
+    // ── BACKUP & MIGRATE ───────────────────────────────────────
+    if (method === 'POST' && p0 === 'migrate') {
+      const denied = await requireAuth(request, db, env);
+      if (denied) return denied;
+      return jsonResponse({ ok: true, mode: 'd1', connected: true });
+    }
+
+    if (p0 === 'backup') {
+      const denied = await requireAuth(request, db, env);
+      if (denied) return denied;
+      if (method === 'GET' && p1 === 'status') {
+        const lastBackupAt = await getSiteSetting(db, 'last_backup_at');
+        const dismissedUntil = await getSiteSetting(db, 'backup_reminder_dismissed_until');
+        return jsonResponse({
+          lastBackupAt,
+          dismissedUntil,
+          daysSinceLastBackup: null,
+          shouldRemind: false,
+        });
+      }
+      if (method === 'POST' && p1 === 'dismiss-reminder') {
+        const dismissedUntil = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+        await setSiteSetting(db, 'backup_reminder_dismissed_until', dismissedUntil);
+        return jsonResponse({ ok: true, dismissedUntil });
+      }
+      if (method === 'GET' && p1 === 'download') {
+        const now = new Date();
+        const dateStr = now.toISOString().slice(0, 10);
+        const filename = `backup-${dateStr}.sql`;
+        const tablesRes = await db
+          .prepare(`SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY rowid ASC`)
+          .all<{ name?: string; sql?: string }>();
+        const lines = [
+          `-- Menu Maker Cloudflare D1 SQL Backup`,
+          `-- Generated at: ${now.toISOString()}`,
+          `PRAGMA foreign_keys=OFF;`,
+          '',
+        ];
+        for (const t of tablesRes.results || []) {
+          const tableName = String(t.name || '');
+          if (!tableName || tableName === 'admin_credentials') continue;
+          const qName = `"${tableName.replace(/"/g, '""')}"`;
+          lines.push(`DROP TABLE IF EXISTS ${qName};`);
+          if (t.sql) lines.push(`${String(t.sql).replace(/;+\s*$/, '')};`);
+          const dataRes = await db.prepare(`SELECT * FROM ${qName}`).all<Record<string, unknown>>();
+          const rows = dataRes.results || [];
+          if (rows.length > 0) {
+            const cols = Object.keys(rows[0]);
+            const colsSql = cols.map((c) => `"${c.replace(/"/g, '""')}"`).join(', ');
+            for (const row of rows) {
+              const valsSql = cols.map((c) => escapeSqlValue(row[c])).join(', ');
+              lines.push(`INSERT INTO ${qName} (${colsSql}) VALUES (${valsSql});`);
+            }
+          }
+          lines.push('');
+        }
+        lines.push(`PRAGMA foreign_keys=ON;`);
+        await setSiteSetting(db, 'last_backup_at', now.toISOString());
+        return new Response(lines.join('\n'), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/sql; charset=utf-8',
+            'Content-Disposition': `attachment; filename="${filename}"`,
+            'X-Backup-Filename': filename,
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+      if (method === 'POST' && p1 === 'restore') {
+        const body = await readJsonBody(request);
+        const sqlText = typeof body.sql === 'string' ? body.sql : '';
+        if (!sqlText.trim()) {
+          return jsonResponse({ ok: false, error: 'Empty SQL backup content' }, 400);
+        }
+        if (sqlText.length > 25 * 1024 * 1024) {
+          return jsonResponse({ ok: false, error: 'SQL backup file exceeds 25MB limit' }, 400);
+        }
+        const rawStatements = splitSqlStatements(sqlText);
+        if (rawStatements.length === 0) {
+          return jsonResponse({ ok: false, error: 'No SQL statements found in backup file' }, 400);
+        }
+        const forbiddenPatterns = [
+          /\bATTACH\b/i,
+          /\bDETACH\b/i,
+          /\bLOAD_EXTENSION\b/i,
+          /\bADMIN_CREDENTIALS\b/i,
+          /\bVACUUM\s+INTO\b/i,
+        ];
+        const allowedStart =
+          /^(BEGIN|COMMIT|ROLLBACK|PRAGMA|DROP\s+TABLE|CREATE\s+TABLE|CREATE\s+(UNIQUE\s+)?INDEX|ALTER\s+TABLE|INSERT\s+(OR\s+REPLACE\s+|OR\s+IGNORE\s+)?INTO|DELETE\s+FROM|UPDATE\s+)/i;
+        for (const stmt of rawStatements) {
+          for (const pat of forbiddenPatterns) {
+            if (pat.test(stmt)) {
+              return jsonResponse({ ok: false, error: 'Unsafe SQL statement rejected during restore' }, 400);
+            }
+          }
+          if (!allowedStart.test(stmt.trim())) {
+            return jsonResponse({ ok: false, error: 'Unsupported SQL statement type in backup file' }, 400);
+          }
+        }
+        const tablesSet = new Set<string>();
+        for (const stmt of rawStatements) {
+          const m = stmt.match(
+            /^(?:CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|INSERT\s+(?:OR\s+(?:REPLACE|IGNORE)\s+)?INTO)\s+"?([a-zA-Z0-9_]+)"?/i
+          );
+          if (m?.[1] && m[1] !== 'admin_credentials') {
+            tablesSet.add(m[1]);
+          }
+        }
+        if (tablesSet.size === 0) {
+          return jsonResponse(
+            { ok: false, error: 'Backup file does not contain valid table definitions or rows' },
+            400
+          );
+        }
+        const executable = rawStatements.filter(
+          (s) =>
+            !/^(BEGIN(\s+TRANSACTION)?|COMMIT|ROLLBACK|PRAGMA\s+foreign_keys)/i.test(s.trim())
+        );
+        await db.prepare('PRAGMA foreign_keys=OFF').run();
+        try {
+          await db.batch(executable.map((sql) => db.prepare(sql)));
+        } finally {
+          await db.prepare('PRAGMA foreign_keys=ON').run();
+          schemaReadyFor = null;
+          await ensureSchemaAndSeed(env);
+        }
+        return jsonResponse({
+          ok: true,
+          statementsExecuted: executable.length,
+          tablesRestored: Array.from(tablesSet),
+        });
+      }
+    }
+
+    return jsonResponse({ error: `API route not found: ${method} ${url.pathname}` }, 404);
+  } catch (err: any) {
+    return jsonResponse(
+      { ok: false, error: err?.message || 'Internal Cloudflare Function error' },
+      500,
+      NO_STORE_HEADERS
+    );
+  }
+}
