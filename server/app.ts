@@ -1,5 +1,4 @@
 import express from 'express';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   authenticateAdminLogin,
   clearSessionCookie,
@@ -8,6 +7,7 @@ import {
   requireAdminAuth,
   setSessionCookie,
   setupInitialAdminPassword,
+  updateAdminAccount,
   updateAdminPassword,
 } from './auth.js';
 import {
@@ -16,9 +16,10 @@ import {
   getBackupReminderStatus,
   restoreSqlBackup,
 } from './backup.js';
+import { setD1Database, type CloudflareEnv } from './d1.js';
 import {
   dbCreateOrder,
-  dbDeleteImageAndCloudinary,
+  dbDeleteMedia,
   dbGetAllTemplateSettings,
   dbGetHealth,
   dbGetMenuAnalytics,
@@ -37,6 +38,13 @@ import {
   type ServerMenuStatus,
   type ServerOrderStatus,
 } from './db.js';
+import {
+  getMediaObject,
+  putMediaObject,
+  setR2Bucket,
+  validateAndBuildMediaKey,
+  type R2Bucket,
+} from './r2.js';
 
 function setNoStoreHeaders(res: express.Response) {
   res.setHeader(
@@ -50,7 +58,21 @@ function setNoStoreHeaders(res: express.Response) {
 
 export function createApiRouter() {
   const router = express.Router();
-  router.use(express.json({ limit: '26mb' }));
+  router.use((req, _res, next) => {
+    const reqEnv = (req as unknown as { env?: CloudflareEnv; cfEnv?: CloudflareEnv })
+      .env || (req as unknown as { cfEnv?: CloudflareEnv }).cfEnv;
+    const globalEnv = (globalThis as unknown as { __CF_ENV__?: CloudflareEnv }).__CF_ENV__;
+    const d1 = reqEnv?.DB || globalEnv?.DB;
+    if (d1) {
+      setD1Database(d1);
+    }
+    const r2 = (reqEnv?.IMAGES || globalEnv?.IMAGES) as R2Bucket | undefined;
+    if (r2) {
+      setR2Bucket(r2);
+    }
+    next();
+  });
+  router.use(express.json({ limit: '36mb' }));
 
   router.get('/health', async (_req, res) => {
     try {
@@ -61,7 +83,7 @@ export function createApiRouter() {
     }
   });
 
-  // Admin Authentication Routes (Server-Side Verified — Owner Khaled)
+  // Admin Authentication Routes (Server-Side Verified — Owner Admin)
   router.get('/admin/status', async (req, res) => {
     setNoStoreHeaders(res);
     try {
@@ -79,7 +101,7 @@ export function createApiRouter() {
     try {
       const email = String(req.body?.email || '');
       const password = String(req.body?.password || '');
-      const name = String(req.body?.name || 'Khaled');
+      const name = String(req.body?.name || 'Admin');
       const result = await setupInitialAdminPassword({ email, password, name });
       if (!result.ok) {
         return res.status(400).json(result);
@@ -122,13 +144,33 @@ export function createApiRouter() {
       if (!result.ok) {
         return res.status(400).json(result);
       }
-      return res.json(result);
+      clearSessionCookie(req, res);
+      return res.json({ ...result, loggedOut: true });
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: err?.message || 'Update failed' });
     }
   });
 
-  // Turso Backup & Restore Routes (Admin Only)
+  router.post('/admin/account', requireAdminAuth, async (req, res) => {
+    try {
+      const result = await updateAdminAccount({
+        newEmail: typeof req.body?.newEmail === 'string' ? req.body.newEmail : '',
+        currentPassword: String(req.body?.currentPassword || ''),
+        newPassword: typeof req.body?.newPassword === 'string' ? req.body.newPassword : '',
+        confirmPassword:
+          typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '',
+      });
+      if (!result.ok) {
+        return res.status(400).json(result);
+      }
+      clearSessionCookie(req, res);
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Account update failed' });
+    }
+  });
+
+  // Cloudflare D1 Backup & Restore Routes (Admin Only)
   router.get('/backup/status', requireAdminAuth, async (_req, res) => {
     try {
       const status = await getBackupReminderStatus();
@@ -293,16 +335,80 @@ export function createApiRouter() {
     }
   });
 
+  // Cloudflare R2 Media Routes (binding: env.IMAGES)
+  router.post('/media/upload', requireAdminAuth, async (req, res) => {
+    try {
+      const dataUrl = String(req.body?.dataUrl || '').trim();
+      const folder = String(req.body?.folder || 'uploads').trim().toLowerCase();
+      const filenameHint = String(req.body?.filename || 'media').trim();
+      const explicitMime = String(req.body?.contentType || '').trim().toLowerCase();
+
+      const match = dataUrl.match(/^data:([a-zA-Z0-9/+.-]+);base64,(.+)$/s);
+      if (!match) {
+        return res.status(400).json({ ok: false, error: 'Invalid base64 data URL' });
+      }
+      const mimeType = explicitMime || match[1].toLowerCase();
+      const buffer = Buffer.from(match[2], 'base64');
+
+      const validated = validateAndBuildMediaKey({
+        folder,
+        mimeType,
+        filenameHint,
+        byteLength: buffer.byteLength,
+      });
+      if (!validated.ok) {
+        return res.status(400).json({ ok: false, error: validated.error });
+      }
+
+      const stored = await putMediaObject(
+        validated.key,
+        new Uint8Array(buffer),
+        validated.contentType
+      );
+      const url = `/api/media/${stored.key}`;
+      return res.json({
+        ok: true,
+        secure_url: url,
+        optimized_url: url,
+        public_id: stored.key,
+        folder: validated.folder,
+        bytes: buffer.byteLength,
+        contentType: validated.contentType,
+        storage: stored.storage,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        error: err?.message || 'Failed to upload media to R2',
+      });
+    }
+  });
+
+  router.get('/media/:folder/:filename', async (req, res) => {
+    try {
+      const media = await getMediaObject(req.params.folder, req.params.filename);
+      if (!media) {
+        return res.status(404).json({ error: 'Media not found' });
+      }
+      res.setHeader('Content-Type', media.contentType);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.send(media.bytes);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to read media' });
+    }
+  });
+
   router.post('/images/delete', requireAdminAuth, async (req, res) => {
     try {
       const publicId = String(req.body?.public_id || req.body?.publicId || '').trim();
       if (!publicId) {
         return res.status(400).json({ error: 'public_id is required' });
       }
-      const result = await dbDeleteImageAndCloudinary(publicId);
+      const result = await dbDeleteMedia(publicId);
       return res.json({ ok: true, ...result });
     } catch (err: any) {
-      return res.status(500).json({ error: err?.message || 'Failed to delete image' });
+      return res.status(500).json({ error: err?.message || 'Failed to delete media' });
     }
   });
 
@@ -376,78 +482,6 @@ export function createApiRouter() {
       return res
         .status(500)
         .json({ error: err?.message || 'Failed to load analytics' });
-    }
-  });
-
-  // Server-Side Gemini AI Translation Route (Menu Items AR <-> EN)
-  router.post('/ai/translate', requireAdminAuth, async (req, res) => {
-    try {
-      const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-      if (!apiKey) {
-        return res.status(503).json({
-          ok: false,
-          error: 'GEMINI_API_KEY is not configured on the server.',
-        });
-      }
-
-      const text = String(req.body?.text || '').trim();
-      const sourceLang = req.body?.sourceLang === 'en' ? 'en' : 'ar';
-      const targetLang = req.body?.targetLang === 'ar' ? 'ar' : 'en';
-      const fieldType =
-        req.body?.fieldType === 'description' ? 'dish description' : 'dish name';
-
-      if (!text) {
-        return res.status(400).json({ ok: false, error: 'Text is required' });
-      }
-
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
-
-      const fromName = sourceLang === 'ar' ? 'Arabic' : 'English';
-      const toName = targetLang === 'ar' ? 'Arabic' : 'English';
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Translate this restaurant menu ${fieldType} from ${fromName} to natural, appetizing ${toName}. Keep it concise (if description, <= 95 characters). Input: "${text}"`,
-        config: {
-          systemInstruction:
-            'You are an expert bilingual Arabic/English culinary menu translator for restaurants. Return only the clean translated text in JSON.',
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              translatedText: {
-                type: Type.STRING,
-                description: `Natural ${toName} translation of the restaurant menu ${fieldType}.`,
-              },
-            },
-            required: ['translatedText'],
-          },
-        },
-      });
-
-      const rawJson = (response.text || '{}').trim();
-      const parsed = JSON.parse(rawJson) as { translatedText?: string };
-      const translatedText = (parsed.translatedText || '').trim();
-      if (!translatedText) {
-        return res.status(502).json({
-          ok: false,
-          error: 'AI returned an empty translation',
-        });
-      }
-      return res.json({ ok: true, translatedText });
-    } catch (err: any) {
-      return res.status(500).json({
-        ok: false,
-        error: err?.message || 'AI translation failed',
-      });
     }
   });
 

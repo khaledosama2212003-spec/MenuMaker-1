@@ -1,12 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { UtensilsCrossed } from 'lucide-react';
 import {
-  GoogleReviewSlot,
   Language,
   MenuData,
   MenuStatus,
-  MenuTemplate,
-  RestaurantTypeId,
   TemplateColors,
   TemplateSettings,
   ThemeId,
@@ -14,7 +11,6 @@ import {
 } from './types/menu';
 import { DEFAULT_MENU } from './data/defaultMenu';
 import { getCopy } from './utils/i18n';
-import { getPresetByType } from './utils/restaurantPresets';
 import {
   apiFetchAllTemplateSettings,
   apiFetchFreshMenuByShortCode,
@@ -30,7 +26,7 @@ import {
   apiUpdateMenuStatus,
   getAdminSessionToken,
 } from './utils/apiClient';
-import { deleteImageFromCloudinaryAndDb } from './utils/cloudinary';
+import { deleteMediaAndDb } from './utils/r2Media';
 import {
   loadHeroVideoUrl,
   resolveRestaurantVideoKey,
@@ -39,7 +35,6 @@ import {
   ColorPalettePreset,
   buildDefaultTemplateSettings,
   loadAllTemplateSettingsFromStorage,
-  resolveTemplateSettingsForTemplate,
   saveTemplateSettingsToStorage,
 } from './utils/themeLibrary';
 import {
@@ -145,7 +140,7 @@ export default function App() {
     }
   }, [lang]);
 
-  // Keep Khaled logged in across reloads via signed HttpOnly session cookie
+  // Keep Admin logged in across reloads via signed HttpOnly session cookie
   useEffect(() => {
     if (customerShortCode) {
       setCheckingOwnerSession(false);
@@ -213,7 +208,7 @@ export default function App() {
     };
   }, [customerShortCode]);
 
-  // Hydrate clients, trashed menus, and independent template settings from Postgres/API
+  // Hydrate clients, trashed menus, and independent template settings from Cloudflare D1/API
   useEffect(() => {
     if (customerShortCode || !ownerUnlocked) return;
     let active = true;
@@ -562,7 +557,7 @@ export default function App() {
           if (g.publicId) publicIds.push(g.publicId);
         });
         publicIds.forEach((pid) => {
-          void deleteImageFromCloudinaryAndDb(pid);
+          void deleteMediaAndDb(pid);
         });
       }
       void apiPermanentDeleteMenu(clientKey);
@@ -760,67 +755,6 @@ export default function App() {
     [clients, draftMenu]
   );
 
-  const googleReviewsTimerRef = useRef<number | null>(null);
-
-  const handleSaveClientGoogleReviews = useCallback(
-    async (
-      clientKey: string,
-      patch: {
-        googleReviewsEnabled?: boolean;
-        googleMapsReviewLinks?: string[];
-        googleReviewSlots?: GoogleReviewSlot[];
-      },
-      immediate?: boolean
-    ) => {
-      if (!clientKey) return;
-      let latestUpdated: MenuData | null = null;
-
-      setClients((prev) =>
-        prev.map((c) => {
-          if ((c.id || c.shortCode) !== clientKey) return c;
-          latestUpdated = { ...c, ...patch };
-          return latestUpdated;
-        })
-      );
-
-      if (draftMenu && (draftMenu.id || draftMenu.shortCode) === clientKey) {
-        setDraftMenu((prev) => {
-          if (!prev) return prev;
-          const next = { ...prev, ...patch };
-          if (!latestUpdated) latestUpdated = next;
-          return next;
-        });
-      }
-
-      const fallbackSource =
-        latestUpdated ||
-        clients.find((c) => (c.id || c.shortCode) === clientKey) ||
-        (draftMenu && (draftMenu.id || draftMenu.shortCode) === clientKey
-          ? draftMenu
-          : null);
-
-      if (!fallbackSource) return;
-      const merged: MenuData = { ...fallbackSource, ...patch };
-      if (merged.shortCode) {
-        saveMenuToRegistry(merged.shortCode, merged);
-      }
-
-      if (googleReviewsTimerRef.current) {
-        window.clearTimeout(googleReviewsTimerRef.current);
-        googleReviewsTimerRef.current = null;
-      }
-
-      if (immediate) {
-        await apiSaveMenu(merged);
-      } else {
-        googleReviewsTimerRef.current = window.setTimeout(() => {
-          void apiSaveMenu(merged);
-        }, 350);
-      }
-    },
-    [clients, draftMenu]
-  );
-
   // STRICT CUSTOMER VIEW MODE: triggered on #/m/code (or ?m=code / /m/code)
   const customerMenu = useMemo(() => {
     if (!customerShortCode) return null;
@@ -911,72 +845,32 @@ export default function App() {
     setValidationError(null);
   };
 
-  const handleCreateFromType = (typeId: RestaurantTypeId) => {
-    const preset = getPresetByType(typeId);
+  const handleCreateBlankMenu = () => {
     const existingCodes = clients.map((c) => c.shortCode || '');
-    const code = slugifyClientCode(preset.defaultNameEn, existingCodes);
+    const code = slugifyClientCode(`menu-${Date.now().toString(36).slice(-4)}`, existingCodes);
+    const defaultSettings = buildDefaultTemplateSettings('custom', 'black-gold');
     const newClient: MenuData = {
       id: `client-${Date.now()}`,
       shortCode: code,
-      restaurantType: typeId,
-      restaurantNameAr: preset.defaultNameAr,
-      restaurantNameEn: preset.defaultNameEn,
+      templateSettings: defaultSettings,
+      restaurantNameAr: 'مطعم جديد',
+      restaurantNameEn: 'New Restaurant',
       menuLanguageMode: 'both',
-      phone: '01012345678',
-      whatsappPhone: '01012345678',
+      phone: '',
+      whatsappPhone: '',
       logo: '',
       keepOriginalLogo: true,
-      theme: preset.defaultTheme,
+      theme: 'black-gold',
       allowCustomerColorChoice: false,
       showQrCode: false,
-      categories: preset.categories.map((cat) => ({
-        ...cat,
-        items: cat.items.map((it) => ({ ...it })),
-      })),
-      createdAt: new Date().toISOString().slice(0, 10),
-      isActive: true,
-    };
-    const nextList = [newClient, ...clients];
-    setClients(nextList);
-    void apiSaveMenu(newClient);
-    openClientInEditor(newClient.id!, nextList);
-  };
-
-  const handleCreateFromTemplate = (template: MenuTemplate) => {
-    const existingCodes = clients.map((c) => c.shortCode || '');
-    const code = slugifyClientCode(template.nameEn, existingCodes);
-    const resolvedSettings = resolveTemplateSettingsForTemplate(
-      template,
-      templateSettingsMap
-    );
-    const newClient: MenuData = {
-      id: `client-${Date.now()}`,
-      shortCode: code,
-      templateId: template.id,
-      templateSettings: resolvedSettings,
-      restaurantType: template.restaurantType,
-      restaurantNameAr: template.nameAr,
-      restaurantNameEn: template.nameEn,
-      menuLanguageMode: 'both',
-      phone: '01012345678',
-      whatsappPhone: '01012345678',
-      logo: '',
-      keepOriginalLogo: true,
-      theme: template.theme,
-      brandBgImage: resolvedSettings.backgrounds?.brandBackgroundImage || '',
-      brandBgImagePublicId: resolvedSettings.backgrounds?.brandBackgroundPublicId,
-      menuBgMode: resolvedSettings.backgrounds?.menuBackgroundMode || 'solid',
-      menuBgImage: resolvedSettings.backgrounds?.menuBackgroundImage || '',
-      menuBgImagePublicId: resolvedSettings.backgrounds?.menuBackgroundPublicId,
-      menuBgColor:
-        resolvedSettings.backgrounds?.menuBackgroundColor ||
-        resolvedSettings.colors.background,
-      allowCustomerColorChoice: false,
-      showQrCode: false,
-      categories: template.categories.map((cat) => ({
-        ...cat,
-        items: cat.items.map((it) => ({ ...it })),
-      })),
+      categories: [
+        {
+          id: `cat-${Date.now()}`,
+          nameAr: 'القائمة الرئيسية',
+          nameEn: 'Main Menu',
+          items: [],
+        },
+      ],
       createdAt: new Date().toISOString().slice(0, 10),
       isActive: true,
     };
@@ -1052,12 +946,10 @@ export default function App() {
           clients={clients}
           trashedMenus={trashedMenus}
           deleteSuccessMsg={deleteSuccessMsg}
-          templateSettingsMap={templateSettingsMap}
           lang={lang}
           onChangeLang={setLang}
           onOpenEditor={(clientKey) => openClientInEditor(clientKey)}
-          onCreateFromType={handleCreateFromType}
-          onCreateFromTemplate={handleCreateFromTemplate}
+          onCreateNewMenu={handleCreateBlankMenu}
           onDuplicateClient={handleDuplicateClient}
           onChangeClientMenuStatus={handleChangeClientMenuStatus}
           onDeleteClients={handleDeleteClients}
@@ -1067,11 +959,8 @@ export default function App() {
           onOpenClientQr={(client) => {
             if (client.showQrCode === true) setQrTargetMenu(client);
           }}
-          onSaveTemplateSettings={handleSaveTemplateSettings}
           onApplyPaletteToClient={handleApplyPaletteToClient}
           onApplyCustomColorsToClient={handleApplyCustomColorsToClient}
-          onSaveClientGoogleReviews={handleSaveClientGoogleReviews}
-          onBackupRestored={handleReloadAfterBackupRestore}
           onUpdateOwnerPassword={(pw) => apiUpdateAdminPassword(pw)}
           onLockOwner={handleLockOwner}
         />
@@ -1164,13 +1053,6 @@ export default function App() {
             handleChangeClientMenuStatus(
               activeClientId || draftMenu.id || draftMenu.shortCode || '',
               nextStatus
-            )
-          }
-          onSaveGoogleReviews={(patch, immediate) =>
-            handleSaveClientGoogleReviews(
-              activeClientId || draftMenu.id || draftMenu.shortCode || '',
-              patch,
-              immediate
             )
           }
         />

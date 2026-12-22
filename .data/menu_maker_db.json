@@ -106,8 +106,32 @@
   "trashed": {},
   "templateSettings": {},
   "images": {},
-  "siteSettings": {},
+  "siteSettings": {
+    "first_seen_at": "2026-12-22T09:07:49.995Z"
+  },
   "adminCredentials": {
-    "session_signing_secret": "06c4b27cb3c36d04d43390b4c049de97639f283491611532ba1889aeed6ad5a0"
-  }
+    "session_signing_secret": "06c4b27cb3c36d04d43390b4c049de97639f283491611532ba1889aeed6ad5a0",
+    "admin_password_hash": "ed8f30a7afb0d56eef0d6e457aaf9a75:ac2047a24da3007d66d7397ffc37d04d68dcce6efa6bf30dcc796e1d4fc5c3be1c2c663d9459a84f02b2caa4329885c496e4981970ca6e62b64476d1de344667",
+    "session_version": "3"
+  },
+  "users": [
+    {
+      "id": "owner-admin",
+      "email": "admin.menu@gmail.com",
+      "name": "Admin",
+      "role": "owner",
+      "passwordHash": "ed8f30a7afb0d56eef0d6e457aaf9a75:ac2047a24da3007d66d7397ffc37d04d68dcce6efa6bf30dcc796e1d4fc5c3be1c2c663d9459a84f02b2caa4329885c496e4981970ca6e62b64476d1de344667"
+    }
+  ],
+  "admins": [
+    {
+      "id": "owner-admin",
+      "email": "admin.menu@gmail.com",
+      "name": "Admin",
+      "role": "owner",
+      "passwordHash": "ed8f30a7afb0d56eef0d6e457aaf9a75:ac2047a24da3007d66d7397ffc37d04d68dcce6efa6bf30dcc796e1d4fc5c3be1c2c663d9459a84f02b2caa4329885c496e4981970ca6e62b64476d1de344667",
+      "updatedAt": "2026-12-22T09:10:31.952Z"
+    }
+  ],
+  "orders": []
 }

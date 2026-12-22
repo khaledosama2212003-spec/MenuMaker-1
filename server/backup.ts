@@ -2,19 +2,16 @@ import {
   dbGetAllTemplateSettings,
   dbGetSiteSetting,
   dbListMenus,
-  dbSaveTemplateSettings,
   dbSetSiteSetting,
-  dbUpsertMenu,
   extractImagesFromMenu,
-  getPool,
   readLocalStore,
   writeLocalStore,
 } from './db.js';
 import {
-  TURSO_SCHEMA_STATEMENTS,
-  ensureTursoSchema,
-  isTursoConfigured,
-} from './turso.js';
+  D1_SCHEMA_STATEMENTS,
+  ensureD1Schema,
+  isD1Configured,
+} from './d1.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const THIRTY_DAYS_MS = 30 * DAY_MS;
@@ -25,6 +22,7 @@ const EXCLUDED_INTERNAL_TABLES = new Set([
   'sqlite_sequence',
   'sqlite_stat1',
   'sqlite_stat4',
+  '_cf_KV',
 ]);
 
 const FORBIDDEN_RESTORE_PATTERNS = [
@@ -54,11 +52,6 @@ function quoteIdent(ident: string): string {
   return `"${ident.replace(/"/g, '""')}"`;
 }
 
-/**
- * Safely splits SQL script into individual executable statements,
- * respecting single-quoted string literals, double-quoted identifiers,
- * -- line comments, and /* block comments * /
- */
 export function splitSqlStatements(sqlText: string): string[] {
   const statements: string[] = [];
   let current = '';
@@ -180,18 +173,20 @@ export async function generateSqlBackup(): Promise<{
   const dateStr = now.toISOString().slice(0, 10);
   const filename = `backup-${dateStr}.sql`;
 
-  if (isTursoConfigured()) {
-    const client = await ensureTursoSchema();
-    if (!client) throw new Error('Turso client unavailable');
+  if (isD1Configured()) {
+    const db = await ensureD1Schema();
+    if (!db) throw new Error('Cloudflare D1 binding (DB) unavailable');
 
-    const tablesRes = await client.execute(
-      `SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_litestream_%' ORDER BY rowid ASC`
-    );
+    const tablesRes = await db
+      .prepare(
+        `SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY rowid ASC`
+      )
+      .all<{ name?: string; sql?: string }>();
 
     const lines: string[] = [
-      `-- Menu Maker Turso SQL Backup`,
+      `-- Menu Maker Cloudflare D1 SQL Backup`,
       `-- Generated at: ${now.toISOString()}`,
-      `-- Database Engine: Turso (LibSQL / SQLite)`,
+      `-- Database Engine: Cloudflare D1 (SQLite)`,
       `PRAGMA foreign_keys=OFF;`,
       `BEGIN TRANSACTION;`,
       ``,
@@ -200,7 +195,7 @@ export async function generateSqlBackup(): Promise<{
     const dumpedTables: string[] = [];
     let totalRows = 0;
 
-    for (const row of tablesRes.rows) {
+    for (const row of tablesRes.results || []) {
       const tableName = String(row.name || '');
       const createSql = String(row.sql || '');
       if (!tableName || EXCLUDED_INTERNAL_TABLES.has(tableName)) continue;
@@ -212,17 +207,17 @@ export async function generateSqlBackup(): Promise<{
         lines.push(`${createSql.replace(/;+\s*$/, '')};`);
       }
 
-      const dataRes = await client.execute(
-        `SELECT * FROM ${quoteIdent(tableName)}`
-      );
-      const cols = dataRes.columns || [];
-      for (const dataRow of dataRes.rows) {
-        const vals = cols.map((col, idx) => {
-          const r = dataRow as Record<string, unknown>;
-          return col in r ? r[col] : (dataRow as unknown as unknown[])[idx];
-        });
-        lines.push(buildInsertStatement(tableName, cols, vals));
-        totalRows++;
+      const dataRes = await db
+        .prepare(`SELECT * FROM ${quoteIdent(tableName)}`)
+        .all<Record<string, unknown>>();
+      const rows = dataRes.results || [];
+      if (rows.length > 0) {
+        const cols = Object.keys(rows[0]);
+        for (const dataRow of rows) {
+          const vals = cols.map((col) => dataRow[col]);
+          lines.push(buildInsertStatement(tableName, cols, vals));
+          totalRows++;
+        }
       }
       lines.push('');
     }
@@ -242,7 +237,7 @@ export async function generateSqlBackup(): Promise<{
     };
   }
 
-  // Fallback unified SQL dump (when running on Postgres or file store in preview)
+  // Fallback unified D1-compatible SQL dump for local preview store
   const [{ menus, trashed }, templateSettingsMap, lastBackupVal, dismissedVal] =
     await Promise.all([
       dbListMenus(),
@@ -257,7 +252,7 @@ export async function generateSqlBackup(): Promise<{
   ];
 
   const lines: string[] = [
-    `-- Menu Maker Turso-Compatible SQL Backup`,
+    `-- Menu Maker Cloudflare D1-Compatible SQL Backup`,
     `-- Generated at: ${now.toISOString()}`,
     `-- Tables: menus, categories, products, menu_items, branches, template_settings, social_links, settings, site_settings, images`,
     `PRAGMA foreign_keys=OFF;`,
@@ -278,7 +273,7 @@ export async function generateSqlBackup(): Promise<{
     'images',
   ];
 
-  for (const ddl of TURSO_SCHEMA_STATEMENTS) {
+  for (const ddl of D1_SCHEMA_STATEMENTS) {
     if (/\badmin_credentials\b/i.test(ddl)) continue;
     const tblMatch = ddl.match(/CREATE TABLE IF NOT EXISTS (\w+)/i);
     if (tblMatch?.[1]) {
@@ -605,7 +600,6 @@ export async function generateSqlBackup(): Promise<{
   };
 }
 
-// Parse INSERT INTO "table" ("c1", "c2") VALUES (...); for non-Turso local/Postgres fallback restore
 function parseSqlLiteralList(listStr: string): unknown[] {
   const result: unknown[] = [];
   let i = 0;
@@ -709,12 +703,14 @@ export async function restoreSqlBackup(sqlText: string): Promise<{
   }
 
   if (tableNamesSet.size === 0) {
-    throw new Error('Backup file does not contain valid table definitions or rows');
+    throw new Error(
+      'Backup file does not contain valid table definitions or rows'
+    );
   }
 
-  if (isTursoConfigured()) {
-    const client = await ensureTursoSchema();
-    if (!client) throw new Error('Turso client unavailable');
+  if (isD1Configured()) {
+    const db = await ensureD1Schema();
+    if (!db) throw new Error('Cloudflare D1 binding (DB) unavailable');
 
     const executable = rawStatements.filter(
       (s) =>
@@ -723,12 +719,12 @@ export async function restoreSqlBackup(sqlText: string): Promise<{
         )
     );
 
-    await client.execute('PRAGMA foreign_keys=OFF');
+    await db.prepare('PRAGMA foreign_keys=OFF').run();
     try {
-      await client.batch(executable, 'write');
+      await db.batch(executable.map((sql) => db.prepare(sql)));
     } finally {
-      await client.execute('PRAGMA foreign_keys=ON');
-      await ensureTursoSchema(true);
+      await db.prepare('PRAGMA foreign_keys=ON').run();
+      await ensureD1Schema(true);
     }
 
     return {
@@ -738,7 +734,7 @@ export async function restoreSqlBackup(sqlText: string): Promise<{
     };
   }
 
-  // Fallback restore (Local file / Postgres)
+  // Fallback restore for offline local preview store
   const parsedInserts: Record<string, Array<Record<string, any>>> = {};
   for (const stmt of rawStatements) {
     const ins = parseInsertStatement(stmt);
@@ -796,7 +792,10 @@ export async function restoreSqlBackup(sqlText: string): Promise<{
               descAr: String(p.desc_ar || ''),
               descEn: String(p.desc_en || ''),
               price: Number(p.price || 0),
-              oldPrice: p.old_price !== null && p.old_price !== undefined ? Number(p.old_price) : undefined,
+              oldPrice:
+                p.old_price !== null && p.old_price !== undefined
+                  ? Number(p.old_price)
+                  : undefined,
               image: String(p.image_url || ''),
               imagePublicId: String(p.image_public_id || '') || undefined,
               isBestSeller: Boolean(Number(p.is_best_seller || 0)),
@@ -858,17 +857,21 @@ export async function restoreSqlBackup(sqlText: string): Promise<{
         logoPublicId: String(row.logo_public_id || '') || undefined,
         keepOriginalLogo: Number(row.keep_original_logo ?? 1) !== 0,
         brandBgImage: String(row.brand_bg_image_url || ''),
-        brandBgImagePublicId: String(row.brand_bg_image_public_id || '') || undefined,
+        brandBgImagePublicId:
+          String(row.brand_bg_image_public_id || '') || undefined,
         menuBgMode: String(row.menu_bg_mode || 'solid'),
         menuBgImage: String(row.menu_bg_image_url || ''),
-        menuBgImagePublicId: String(row.menu_bg_image_public_id || '') || undefined,
+        menuBgImagePublicId:
+          String(row.menu_bg_image_public_id || '') || undefined,
         menuBgColor: String(row.menu_bg_color || ''),
         theme: String(row.theme || 'black-gold'),
         templateId: String(row.template_id || '') || undefined,
         templateSettings: row.template_settings
           ? JSON.parse(String(row.template_settings))
           : undefined,
-        allowCustomerColorChoice: Boolean(Number(row.allow_customer_color_choice || 0)),
+        allowCustomerColorChoice: Boolean(
+          Number(row.allow_customer_color_choice || 0)
+        ),
         showQrCode: Boolean(Number(row.show_qr_code || 0)),
         customDomain: String(row.custom_domain || '') || undefined,
         menuStatus:
@@ -879,10 +882,9 @@ export async function restoreSqlBackup(sqlText: string): Promise<{
             : Number(row.is_active ?? 1) !== 0
             ? 'active'
             : 'closed',
-        isActive:
-          row.menu_status
-            ? row.menu_status === 'active'
-            : Number(row.is_active ?? 1) !== 0,
+        isActive: row.menu_status
+          ? row.menu_status === 'active'
+          : Number(row.is_active ?? 1) !== 0,
         categories: mCats,
         branches: mBranches,
         socialLinks: soc
@@ -909,90 +911,52 @@ export async function restoreSqlBackup(sqlText: string): Promise<{
     });
   }
 
-  const pool = getPool();
-  if (!pool) {
-    const existing = readLocalStore();
-    const nextMenus: Record<string, any> = {};
-    const nextTrashed: Record<string, { menu: any; deletedAt: number }> = {};
-    for (const entry of reconstructedMenus) {
-      const key = entry.menu.id || entry.menu.shortCode;
-      if (entry.deletedAt) {
-        nextTrashed[key] = { menu: entry.menu, deletedAt: entry.deletedAt };
-      } else {
-        nextMenus[key] = entry.menu;
-      }
-    }
-    const nextTemplateSettings: Record<string, any> = {};
-    for (const row of templateRows) {
-      const tid = String(row.template_id);
-      nextTemplateSettings[tid] = {
-        template_id: tid,
-        colors: JSON.parse(String(row.colors || '{}')),
-        fonts: JSON.parse(String(row.fonts || '{}')),
-        design: JSON.parse(String(row.design || '{}')),
-        layout_order: JSON.parse(String(row.layout_order || '[]')),
-        backgrounds: JSON.parse(String(row.backgrounds || '{}')),
-        updated_at: new Date().toISOString(),
-      };
-    }
-    const nextImages: Record<string, any> = {};
-    for (const row of imageRows) {
-      if (row.public_id) {
-        nextImages[String(row.public_id)] = row;
-      }
-    }
-    const nextSiteSettings: Record<string, string> = {};
-    for (const row of settingsRows) {
-      if (row.key) nextSiteSettings[String(row.key)] = String(row.value || '');
-    }
-
-    writeLocalStore({
-      menus: nextMenus,
-      trashed: nextTrashed,
-      templateSettings: nextTemplateSettings,
-      images: nextImages,
-      siteSettings: nextSiteSettings,
-      adminCredentials: existing.adminCredentials,
-    });
-  } else {
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(
-        'TRUNCATE TABLE images, social_links, branches, menu_items, products, categories, menus, template_settings, settings, site_settings CASCADE'
-      );
-      await client.query('COMMIT');
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
-    }
-
-    for (const entry of reconstructedMenus) {
-      await dbUpsertMenu(entry.menu);
-      if (entry.deletedAt) {
-        await pool.query(`UPDATE menus SET deleted_at = $1 WHERE id = $2`, [
-          entry.deletedAt,
-          entry.menu.id,
-        ]);
-      }
-    }
-    for (const row of templateRows) {
-      await dbSaveTemplateSettings(String(row.template_id), {
-        colors: JSON.parse(String(row.colors || '{}')),
-        fonts: JSON.parse(String(row.fonts || '{}')),
-        design: JSON.parse(String(row.design || '{}')),
-        layout_order: JSON.parse(String(row.layout_order || '[]')),
-        backgrounds: JSON.parse(String(row.backgrounds || '{}')),
-      });
-    }
-    for (const row of settingsRows) {
-      if (row.key) {
-        await dbSetSiteSetting(String(row.key), String(row.value || ''));
-      }
+  const existing = readLocalStore();
+  const nextMenus: Record<string, any> = {};
+  const nextTrashed: Record<string, { menu: any; deletedAt: number }> = {};
+  for (const entry of reconstructedMenus) {
+    const key = entry.menu.id || entry.menu.shortCode;
+    if (entry.deletedAt) {
+      nextTrashed[key] = { menu: entry.menu, deletedAt: entry.deletedAt };
+    } else {
+      nextMenus[key] = entry.menu;
     }
   }
+  const nextTemplateSettings: Record<string, any> = {};
+  for (const row of templateRows) {
+    const tid = String(row.template_id);
+    nextTemplateSettings[tid] = {
+      template_id: tid,
+      colors: JSON.parse(String(row.colors || '{}')),
+      fonts: JSON.parse(String(row.fonts || '{}')),
+      design: JSON.parse(String(row.design || '{}')),
+      layout_order: JSON.parse(String(row.layout_order || '[]')),
+      backgrounds: JSON.parse(String(row.backgrounds || '{}')),
+      updated_at: new Date().toISOString(),
+    };
+  }
+  const nextImages: Record<string, any> = {};
+  for (const row of imageRows) {
+    if (row.public_id) {
+      nextImages[String(row.public_id)] = row;
+    }
+  }
+  const nextSiteSettings: Record<string, string> = {};
+  for (const row of settingsRows) {
+    if (row.key) nextSiteSettings[String(row.key)] = String(row.value || '');
+  }
+
+  writeLocalStore({
+    menus: nextMenus,
+    trashed: nextTrashed,
+    templateSettings: nextTemplateSettings,
+    images: nextImages,
+    siteSettings: nextSiteSettings,
+    adminCredentials: existing.adminCredentials,
+    users: existing.users,
+    admins: existing.admins,
+    orders: existing.orders,
+  });
 
   return {
     ok: true,
@@ -1009,7 +973,9 @@ export async function getBackupReminderStatus(): Promise<{
 }> {
   const now = Date.now();
   const lastBackupAt = await dbGetSiteSetting('last_backup_at');
-  const dismissedUntil = await dbGetSiteSetting('backup_reminder_dismissed_until');
+  const dismissedUntil = await dbGetSiteSetting(
+    'backup_reminder_dismissed_until'
+  );
 
   let firstSeenAt = await dbGetSiteSetting('first_seen_at');
   if (!firstSeenAt) {
@@ -1022,7 +988,6 @@ export async function getBackupReminderStatus(): Promise<{
     const parsed = Date.parse(lastBackupAt);
     if (!Number.isNaN(parsed)) referenceMs = parsed;
   } else {
-    // If never downloaded a backup, check oldest menu created_at or first_seen_at
     const { menus } = await dbListMenus();
     let oldestMs = Date.parse(firstSeenAt);
     for (const m of menus) {

@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
-  BarChart3,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -39,7 +38,6 @@ import {
 } from 'lucide-react';
 import {
   GalleryPhoto,
-  GoogleReviewSlot,
   Language,
   MenuBranch,
   MenuCategory,
@@ -47,7 +45,6 @@ import {
   MenuItem,
   MenuLanguageMode,
   MenuStatus,
-  RestaurantTypeId,
   SocialLinksConfig,
   ThemeId,
   resolveMenuStatus,
@@ -60,11 +57,10 @@ import {
   fixProductImage,
 } from '../utils/imageEnhancer';
 import {
-  deleteImageFromCloudinaryAndDb,
-  optimizeCloudinaryUrl,
-  uploadToCloudinary,
-} from '../utils/cloudinary';
-import { RESTAURANT_TYPES, getPresetByType } from '../utils/restaurantPresets';
+  deleteMediaAndDb,
+  normalizeMediaUrl,
+  uploadMediaToR2,
+} from '../utils/r2Media';
 import {
   downloadQrForPrinting,
   printQrPoster,
@@ -81,15 +77,9 @@ import {
   processHeroVideoFile,
   resolveRestaurantVideoKey,
   saveHeroVideoBlob,
-  uploadHeroVideoToCloudinary,
+  uploadHeroVideoToR2,
 } from '../utils/heroVideoStorage';
 import { LanguageSwitch } from './LanguageSwitch';
-import { apiTranslateMenuText } from '../utils/apiClient';
-import {
-  GoogleReviewsManager,
-  normalizeGoogleReviewSlots,
-} from './GoogleReviewsManager';
-import { MenuAnalyticsPanel } from './MenuAnalyticsPanel';
 
 interface ControlPanelProps {
   menu: MenuData;
@@ -115,14 +105,6 @@ interface ControlPanelProps {
   onSaveMenuStatus: (
     nextStatus: MenuStatus
   ) => Promise<{ ok: boolean; error?: string }>;
-  onSaveGoogleReviews?: (
-    patch: {
-      googleReviewsEnabled?: boolean;
-      googleMapsReviewLinks?: string[];
-      googleReviewSlots?: GoogleReviewSlot[];
-    },
-    immediate?: boolean
-  ) => Promise<void> | void;
 }
 
 const READY_WELCOME_PHRASES = {
@@ -156,7 +138,6 @@ export function ControlPanel({
   onOpenDesignCustomizer,
   onGenerateQr,
   onSaveMenuStatus,
-  onSaveGoogleReviews,
 }: ControlPanelProps) {
   const copy = getCopy(lang);
   const isRtl = lang === 'ar';
@@ -192,27 +173,6 @@ export function ControlPanel({
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [galleryPage, setGalleryPage] = useState(0);
   const [uploadingSlot, setUploadingSlot] = useState<number | null>(null);
-
-  // Analytics & 10-slot Google Reviews modal + AI Translation state
-  const [analyticsOpen, setAnalyticsOpen] = useState(true);
-  const [reviewsModalOpen, setReviewsModalOpen] = useState(false);
-  const [reviewsSaving, setReviewsSaving] = useState(false);
-  const [reviewsSavedAt, setReviewsSavedAt] = useState<number | null>(null);
-  const [translatingKey, setTranslatingKey] = useState<string | null>(null);
-  const [translationSuggestions, setTranslationSuggestions] = useState<
-    Record<
-      string,
-      {
-        targetField: 'nameAr' | 'nameEn' | 'descAr' | 'descEn';
-        text: string;
-      }
-    >
-  >({});
-  const [translationError, setTranslationError] = useState<{
-    itemId: string;
-    message: string;
-  } | null>(null);
-  const translateTimersRef = useRef<Record<string, number>>({});
 
   // Menu Status (Single Source of Truth)
   const currentMenuStatus = resolveMenuStatus(menu);
@@ -325,9 +285,9 @@ export function ControlPanel({
       const sourceToUpload = res.fixedDataUrl || file;
       const prevPublicId = menu.logoPublicId;
       try {
-        const cloud = await uploadToCloudinary(sourceToUpload, 'avatars', `logo-${Date.now()}.jpg`);
+        const cloud = await uploadMediaToR2(sourceToUpload, 'avatars', `logo-${Date.now()}.jpg`);
         if (prevPublicId && prevPublicId !== cloud.public_id) {
-          void deleteImageFromCloudinaryAndDb(prevPublicId);
+          void deleteMediaAndDb(prevPublicId);
         }
         onChangeMenu((prev) => ({
           ...prev,
@@ -359,7 +319,7 @@ export function ControlPanel({
       originalLogo: undefined,
     }));
     if (publicId) {
-      await deleteImageFromCloudinaryAndDb(publicId);
+      await deleteMediaAndDb(publicId);
     }
   };
 
@@ -371,11 +331,11 @@ export function ControlPanel({
     if (!file) return;
     setUploadingBg(target);
     try {
-      const cloud = await uploadToCloudinary(file, 'uploads');
+      const cloud = await uploadMediaToR2(file, 'uploads');
       const prevPublicId =
         target === 'brand' ? menu.brandBgImagePublicId : menu.menuBgImagePublicId;
       if (prevPublicId && prevPublicId !== cloud.public_id) {
-        void deleteImageFromCloudinaryAndDb(prevPublicId);
+        void deleteMediaAndDb(prevPublicId);
       }
       onChangeMenu((prev) =>
         target === 'brand'
@@ -411,7 +371,7 @@ export function ControlPanel({
           }
     );
     if (publicId) {
-      await deleteImageFromCloudinaryAndDb(publicId);
+      await deleteMediaAndDb(publicId);
     }
   };
 
@@ -432,12 +392,12 @@ export function ControlPanel({
       let resolvedUrl = localUrl;
       let resolvedPublicId: string | undefined;
       try {
-        const cloud = await uploadHeroVideoToCloudinary(blob);
+        const cloud = await uploadHeroVideoToR2(blob);
         if (cloud?.secure_url) {
           resolvedUrl = cloud.secure_url;
           resolvedPublicId = cloud.public_id;
           if (menu.heroVideoPublicId && menu.heroVideoPublicId !== cloud.public_id) {
-            void deleteImageFromCloudinaryAndDb(menu.heroVideoPublicId);
+            void deleteMediaAndDb(menu.heroVideoPublicId);
           }
         }
       } catch {
@@ -476,7 +436,7 @@ export function ControlPanel({
       heroVideoPublicId: undefined,
     }));
     if (prevPublicId) {
-      void deleteImageFromCloudinaryAndDb(prevPublicId);
+      void deleteMediaAndDb(prevPublicId);
     }
   };
 
@@ -485,10 +445,10 @@ export function ControlPanel({
     if (!file) return;
     setUploadingHeroCover(true);
     try {
-      const cloud = await uploadToCloudinary(file, 'uploads');
+      const cloud = await uploadMediaToR2(file, 'uploads');
       const prevPublicId = menu.heroVideoCoverPublicId;
       if (prevPublicId && prevPublicId !== cloud.public_id) {
-        void deleteImageFromCloudinaryAndDb(prevPublicId);
+        void deleteMediaAndDb(prevPublicId);
       }
       onChangeMenu((prev) => ({
         ...prev,
@@ -509,7 +469,7 @@ export function ControlPanel({
       heroVideoCoverPublicId: undefined,
     }));
     if (prevPublicId) {
-      await deleteImageFromCloudinaryAndDb(prevPublicId);
+      await deleteMediaAndDb(prevPublicId);
     }
   };
 
@@ -528,23 +488,7 @@ export function ControlPanel({
     }));
   };
 
-  const handleTypeChange = (typeId: RestaurantTypeId) => {
-    const preset = getPresetByType(typeId);
-    onChangeMenu((prev) => ({
-      ...prev,
-      restaurantType: typeId,
-      theme: preset.defaultTheme,
-      categories: preset.categories.map((cat) => ({
-        ...cat,
-        items: cat.items.map((it) => ({ ...it })),
-      })),
-    }));
-    if (preset.categories[0]) {
-      setOpenCatId(preset.categories[0].id);
-    }
-  };
-
-  // Branches handlers (up to 20 branches with Google Maps & Reviews)
+  // Branches handlers (up to 20 branches with Google Maps)
   const branches = menu.branches || [];
   const handleAddBranch = () => {
     if (branches.length >= 20) return;
@@ -560,7 +504,6 @@ export function ControlPanel({
       workingHours: '',
       googleMapsUrl: '',
       googleMapsEmbedUrl: '',
-      googleReviewsUrl: '',
     };
     onChangeMenu((prev) => ({
       ...prev,
@@ -666,95 +609,6 @@ export function ControlPanel({
     }));
   };
 
-  const triggerAiTranslate = async (
-    catId: string,
-    item: MenuItem,
-    sourceField: 'nameAr' | 'nameEn' | 'descAr' | 'descEn',
-    overrideText?: string,
-    forceApply?: boolean
-  ) => {
-    const rawText = (overrideText ?? item[sourceField] ?? '').trim();
-    if (!rawText) return;
-
-    const sourceLang: Language =
-      sourceField === 'nameAr' || sourceField === 'descAr' ? 'ar' : 'en';
-    const targetLang: Language = sourceLang === 'ar' ? 'en' : 'ar';
-    const targetField: 'nameAr' | 'nameEn' | 'descAr' | 'descEn' =
-      sourceField === 'nameAr'
-        ? 'nameEn'
-        : sourceField === 'nameEn'
-          ? 'nameAr'
-          : sourceField === 'descAr'
-            ? 'descEn'
-            : 'descAr';
-    const fieldType: 'name' | 'description' =
-      sourceField === 'descAr' || sourceField === 'descEn' ? 'description' : 'name';
-
-    const fieldKey = `${item.id}:${sourceField}`;
-    setTranslatingKey(fieldKey);
-    setTranslationError((prev) => (prev?.itemId === item.id ? null : prev));
-
-    try {
-      const res = await apiTranslateMenuText({
-        text: rawText,
-        sourceLang,
-        targetLang,
-        fieldType,
-      });
-      if (!res.ok || !res.translatedText) {
-        if (forceApply) {
-          setTranslationError({
-            itemId: item.id,
-            message:
-              res.error ||
-              (isRtl ? 'تعذر الترجمة التلقائية حالياً' : 'Auto-translation failed'),
-          });
-        }
-        return;
-      }
-
-      const translated =
-        fieldType === 'description'
-          ? res.translatedText.slice(0, 100)
-          : res.translatedText;
-      const currentTarget = (item[targetField] || '').trim();
-
-      if (forceApply || !currentTarget) {
-        handleUpdateItem(catId, item.id, { [targetField]: translated });
-        setTranslationSuggestions((prev) => {
-          const next = { ...prev };
-          delete next[item.id];
-          return next;
-        });
-      } else if (currentTarget !== translated) {
-        setTranslationSuggestions((prev) => ({
-          ...prev,
-          [item.id]: { targetField, text: translated },
-        }));
-      }
-    } finally {
-      setTranslatingKey((prev) => (prev === fieldKey ? null : prev));
-    }
-  };
-
-  const scheduleAutoTranslate = (
-    catId: string,
-    item: MenuItem,
-    sourceField: 'nameAr' | 'nameEn' | 'descAr' | 'descEn',
-    newValue: string
-  ) => {
-    if (!(showArFields && showEnFields)) return;
-    const timerKey = `${item.id}:${sourceField}`;
-    if (translateTimersRef.current[timerKey]) {
-      window.clearTimeout(translateTimersRef.current[timerKey]);
-    }
-    const trimmed = newValue.trim();
-    if (trimmed.length < 2) return;
-    translateTimersRef.current[timerKey] = window.setTimeout(() => {
-      void triggerAiTranslate(catId, item, sourceField, trimmed, false);
-    }, 900);
-  };
-
   const handleDeleteItem = (catId: string, itemId: string) => {
     onChangeMenu((prev) => ({
       ...prev,
@@ -782,13 +636,13 @@ export function ControlPanel({
       const prevPublicId = currentItem?.imagePublicId;
 
       try {
-        const cloud = await uploadToCloudinary(
+        const cloud = await uploadMediaToR2(
           result.fixedDataUrl || file,
           'products',
           `dish-${itemId}.jpg`
         );
         if (prevPublicId && prevPublicId !== cloud.public_id) {
-          void deleteImageFromCloudinaryAndDb(prevPublicId);
+          void deleteMediaAndDb(prevPublicId);
         }
         handleUpdateItem(catId, itemId, {
           image: cloud.secure_url,
@@ -826,7 +680,7 @@ export function ControlPanel({
       isEnhanced: false,
     });
     if (publicId) {
-      await deleteImageFromCloudinaryAndDb(publicId);
+      await deleteMediaAndDb(publicId);
     }
   };
 
@@ -861,7 +715,7 @@ export function ControlPanel({
       galleryPhotos: (prev.galleryPhotos || []).filter((p) => p.slot !== slotNum),
     }));
     if (existing?.publicId) {
-      await deleteImageFromCloudinaryAndDb(existing.publicId);
+      await deleteMediaAndDb(existing.publicId);
     }
   };
 
@@ -876,13 +730,13 @@ export function ControlPanel({
       const res = await fixGalleryPhoto(file);
       const prevPublicId = getGallerySlot(slotNum)?.publicId;
       try {
-        const cloud = await uploadToCloudinary(
+        const cloud = await uploadMediaToR2(
           res.dataUrl || file,
           'uploads',
           `gallery-${slotNum}.jpg`
         );
         if (prevPublicId && prevPublicId !== cloud.public_id) {
-          void deleteImageFromCloudinaryAndDb(prevPublicId);
+          void deleteMediaAndDb(prevPublicId);
         }
         upsertGallerySlot(slotNum, {
           image: cloud.secure_url,
@@ -1096,54 +950,6 @@ export function ControlPanel({
           )}
         </section>
 
-        {/* Dish Analytics & Menu Views Visual Chart */}
-        <section className="rounded-2xl border border-slate-200 bg-slate-50/70 overflow-hidden">
-          <button
-            type="button"
-            onClick={() => setAnalyticsOpen((prev) => !prev)}
-            className="w-full px-4 py-3 flex items-center justify-between gap-2 bg-white border-b border-slate-100 cursor-pointer"
-          >
-            <div className="flex items-center gap-2">
-              <BarChart3 className="w-4 h-4 text-slate-900 shrink-0" />
-              <span className="text-sm font-extrabold text-slate-900">
-                {isRtl ? 'تحليلات المنيو والأصناف' : 'Menu & Dish Analytics'}
-              </span>
-            </div>
-            {analyticsOpen ? (
-              <ChevronUp className="w-4 h-4 text-slate-500" />
-            ) : (
-              <ChevronDown className="w-4 h-4 text-slate-500" />
-            )}
-          </button>
-          {analyticsOpen && (
-            <div className="p-3">
-              <MenuAnalyticsPanel menu={menu} lang={lang} />
-            </div>
-          )}
-        </section>
-
-        {/* 10-Slot Free Google Reviews Quick Launcher */}
-        <section className="rounded-2xl border border-amber-200 bg-amber-50/60 p-3.5 flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5 text-slate-900 font-extrabold text-sm">
-              <Star className="w-4 h-4 text-amber-500 fill-amber-400 shrink-0" />
-              <span>{isRtl ? 'تقييمات جوجل مابس' : 'Google Maps Reviews'}</span>
-            </div>
-            <p className="text-[11px] font-semibold text-slate-600 mt-0.5">
-              {isRtl
-                ? `مفعل حالياً: ${normalizeGoogleReviewSlots(menu.googleReviewSlots).filter((s) => s.enabled && s.customerName.trim() && s.reviewText.trim()).length} / 10 (مجاني بدون API)`
-                : `Active: ${normalizeGoogleReviewSlots(menu.googleReviewSlots).filter((s) => s.enabled && s.customerName.trim() && s.reviewText.trim()).length} / 10 (Free, No API)`}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setReviewsModalOpen(true)}
-            className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold cursor-pointer shrink-0 whitespace-nowrap"
-          >
-            {isRtl ? 'تعديل التقييمات (10)' : 'Manage (10 Slots)'}
-          </button>
-        </section>
-
         {/* FEATURE 7: Menu Language Mode (Admin Controlled: Arabic Only / English Only / Both) */}
         <section className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
           <div className="flex items-center gap-2">
@@ -1185,24 +991,6 @@ export function ControlPanel({
           </div>
         </section>
 
-        {/* Restaurant Type Selector (12 Types) */}
-        <section className="space-y-2">
-          <label className="block text-sm font-bold text-slate-900">
-            {copy.restaurantTypeLabel}
-          </label>
-          <select
-            value={menu.restaurantType || 'restaurant'}
-            onChange={(e) => handleTypeChange(e.target.value as RestaurantTypeId)}
-            className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
-          >
-            {RESTAURANT_TYPES.map((rt) => (
-              <option key={rt.id} value={rt.id}>
-                {isRtl ? rt.labelAr : rt.labelEn}
-              </option>
-            ))}
-          </select>
-        </section>
-
         <hr className="border-slate-100" />
 
         {/* Restaurant Details + Logo (Feature 2: Keep Original Logo) */}
@@ -1231,7 +1019,7 @@ export function ControlPanel({
                       restaurantNameAr: e.target.value,
                     }))
                   }
-                  placeholder="مشويات النيل"
+                  placeholder="اسم المطعم"
                   className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50/70 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white font-ar"
                 />
               </div>
@@ -1252,7 +1040,7 @@ export function ControlPanel({
                       restaurantNameEn: e.target.value,
                     }))
                   }
-                  placeholder="Nile Grill"
+                  placeholder="Restaurant Name"
                   className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50/70 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white font-en"
                 />
               </div>
@@ -1337,7 +1125,7 @@ export function ControlPanel({
                   <Loader2 className="w-4 h-4 animate-spin text-slate-500 shrink-0" />
                 ) : menu.logo ? (
                   <img
-                    src={optimizeCloudinaryUrl(menu.logo, 160)}
+                    src={normalizeMediaUrl(menu.logo, 160)}
                     alt="Logo"
                     referrerPolicy="no-referrer"
                     className="w-7 h-7 rounded-md object-contain border border-slate-200 shrink-0"
@@ -1347,7 +1135,7 @@ export function ControlPanel({
                 )}
                 <span className="truncate">
                   {enhancingLogo
-                    ? copy.uploadingCloudinary
+                    ? copy.uploadingMedia
                     : menu.logo
                     ? copy.changeLogo
                     : copy.uploadLogo}
@@ -1373,7 +1161,7 @@ export function ControlPanel({
             </div>
             {menu.logo && (
               <span className="inline-block text-[11px] font-bold text-emerald-700">
-                ✓ {menu.logoPublicId ? copy.cloudinarySavedBadge : copy.logoFixedBadge}
+                ✓ {menu.logoPublicId ? copy.mediaSavedBadge : copy.logoFixedBadge}
               </span>
             )}
           </div>
@@ -1586,7 +1374,7 @@ export function ControlPanel({
                     <Loader2 className="w-4 h-4 animate-spin text-slate-500 shrink-0" />
                   ) : menu.brandBgImage ? (
                     <img
-                      src={optimizeCloudinaryUrl(menu.brandBgImage, 160)}
+                      src={normalizeMediaUrl(menu.brandBgImage, 160)}
                       alt="Hero Background"
                       className="w-8 h-8 rounded-lg object-cover border border-slate-200 shrink-0"
                     />
@@ -1595,7 +1383,7 @@ export function ControlPanel({
                   )}
                   <span className="truncate">
                     {uploadingBg === 'brand'
-                      ? copy.uploadingCloudinary
+                      ? copy.uploadingMedia
                       : 'ارفع صورة الخلفية'}
                   </span>
                   <input
@@ -1719,7 +1507,7 @@ export function ControlPanel({
                         <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-500 shrink-0" />
                       ) : menu.heroVideoCoverImage ? (
                         <img
-                          src={optimizeCloudinaryUrl(menu.heroVideoCoverImage, 120)}
+                          src={normalizeMediaUrl(menu.heroVideoCoverImage, 120)}
                           alt="Cover"
                           className="w-6 h-6 rounded object-cover border border-slate-200 shrink-0"
                         />
@@ -1728,7 +1516,7 @@ export function ControlPanel({
                       )}
                       <span className="truncate">
                         {uploadingHeroCover
-                          ? copy.uploadingCloudinary
+                          ? copy.uploadingMedia
                           : 'ارفع صورة الغلاف (Cover Fallback)'}
                       </span>
                       <input
@@ -1768,7 +1556,7 @@ export function ControlPanel({
                     src={menu.heroVideoUrl}
                     poster={
                       menu.heroVideoUseCover !== false
-                        ? optimizeCloudinaryUrl(
+                        ? normalizeMediaUrl(
                             menu.heroVideoCoverImage || menu.brandBgImage,
                             800
                           ) || DEFAULT_HERO_FOOD_IMAGE
@@ -1783,7 +1571,7 @@ export function ControlPanel({
                 ) : (
                   <img
                     src={
-                      optimizeCloudinaryUrl(
+                      normalizeMediaUrl(
                         menu.brandBgImage || menu.heroVideoCoverImage,
                         800
                       ) || DEFAULT_HERO_FOOD_IMAGE
@@ -1807,7 +1595,7 @@ export function ControlPanel({
                 <div className="mt-6 w-20 h-20 rounded-full overflow-hidden border-[3px] border-white shadow-2xl bg-white flex items-center justify-center relative z-10 mb-2.5">
                   {menu.logo ? (
                     <img
-                      src={optimizeCloudinaryUrl(menu.logo, 200)}
+                      src={normalizeMediaUrl(menu.logo, 200)}
                       alt={restaurantName}
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-contain"
@@ -2372,60 +2160,6 @@ export function ControlPanel({
                             className="w-full h-9 px-2.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
                           />
                         </div>
-
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                            {copy.branchMapsUrlLabel}
-                          </label>
-                          <input
-                            type="url"
-                            dir="ltr"
-                            value={branch.googleMapsUrl || ''}
-                            onChange={(e) =>
-                              handleUpdateBranch(branch.id, {
-                                googleMapsUrl: e.target.value,
-                              })
-                            }
-                            placeholder={copy.branchMapsUrlPlaceholder}
-                            className="w-full h-9 px-2.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                            {copy.branchMapsEmbedLabel}
-                          </label>
-                          <input
-                            type="text"
-                            dir="ltr"
-                            value={branch.googleMapsEmbedUrl || ''}
-                            onChange={(e) =>
-                              handleUpdateBranch(branch.id, {
-                                googleMapsEmbedUrl: e.target.value,
-                              })
-                            }
-                            placeholder={copy.branchMapsEmbedPlaceholder}
-                            className="w-full h-9 px-2.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                            {copy.branchReviewsUrlLabel}
-                          </label>
-                          <input
-                            type="url"
-                            dir="ltr"
-                            value={branch.googleReviewsUrl || ''}
-                            onChange={(e) =>
-                              handleUpdateBranch(branch.id, {
-                                googleReviewsUrl: e.target.value,
-                              })
-                            }
-                            placeholder={copy.branchReviewsUrlPlaceholder}
-                            className="w-full h-9 px-2.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
-                          />
-                        </div>
                       </div>
                     )}
                   </div>
@@ -2456,7 +2190,7 @@ export function ControlPanel({
                   <Loader2 className="w-4 h-4 animate-spin text-slate-500 shrink-0" />
                 ) : menu.brandBgImage ? (
                   <img
-                    src={optimizeCloudinaryUrl(menu.brandBgImage, 160)}
+                    src={normalizeMediaUrl(menu.brandBgImage, 160)}
                     alt="Brand BG"
                     className="w-7 h-7 rounded-md object-cover border border-slate-200 shrink-0"
                   />
@@ -2465,7 +2199,7 @@ export function ControlPanel({
                 )}
                 <span className="truncate">
                   {uploadingBg === 'brand'
-                    ? copy.uploadingCloudinary
+                    ? copy.uploadingMedia
                     : copy.uploadBrandBgBtn}
                 </span>
                 <input
@@ -2532,7 +2266,7 @@ export function ControlPanel({
                     <Loader2 className="w-4 h-4 animate-spin text-slate-500 shrink-0" />
                   ) : menu.menuBgImage ? (
                     <img
-                      src={optimizeCloudinaryUrl(menu.menuBgImage, 160)}
+                      src={normalizeMediaUrl(menu.menuBgImage, 160)}
                       alt="Menu BG"
                       className="w-7 h-7 rounded-md object-cover border border-slate-200 shrink-0"
                     />
@@ -2541,7 +2275,7 @@ export function ControlPanel({
                   )}
                   <span className="truncate">
                     {uploadingBg === 'menu'
-                      ? copy.uploadingCloudinary
+                      ? copy.uploadingMedia
                       : copy.galleryUploadBtn}
                   </span>
                   <input
@@ -2954,7 +2688,7 @@ export function ControlPanel({
                                     <Loader2 className="w-5 h-5 animate-spin text-slate-500" />
                                   ) : item.image ? (
                                     <img
-                                      src={optimizeCloudinaryUrl(item.image, 160)}
+                                      src={normalizeMediaUrl(item.image, 160)}
                                       alt={
                                         effectiveMenuLang === 'ar'
                                           ? item.nameAr
@@ -2981,7 +2715,7 @@ export function ControlPanel({
                                     <div className="flex items-center gap-2 min-w-0">
                                       <label className="text-xs font-semibold text-slate-700 hover:text-slate-900 underline underline-offset-2 cursor-pointer truncate">
                                         {isEnhancing
-                                          ? copy.uploadingCloudinary
+                                          ? copy.uploadingMedia
                                           : item.image
                                           ? copy.changePhoto
                                           : copy.uploadPhoto}
@@ -3085,7 +2819,7 @@ export function ControlPanel({
 
                                   {item.isEnhanced && item.image && (
                                     <p className="text-[11px] text-emerald-700 font-semibold tabular-nums">
-                                      ✓ {item.imagePublicId ? copy.cloudinarySavedBadge : copy.enhancedBadge}
+                                      ✓ {item.imagePublicId ? copy.mediaSavedBadge : copy.enhancedBadge}
                                       {item.imageSizeKb ? ` · ${item.imageSizeKb} KB` : ''}
                                     </p>
                                   )}
@@ -3122,40 +2856,6 @@ export function ControlPanel({
                               )}
 
                               <div className="space-y-1.5">
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="text-[10px] font-bold text-slate-500">
-                                    {isRtl ? 'اسم الصنف (ترجمة ذكية تلقائية)' : 'Item Name (AI Bilingual)'}
-                                  </span>
-                                  {showArFields && showEnFields && (
-                                    <button
-                                      type="button"
-                                      disabled={
-                                        translatingKey === `${item.id}:nameAr` ||
-                                        translatingKey === `${item.id}:nameEn`
-                                      }
-                                      onClick={() => {
-                                        const sourceField =
-                                          (item.nameAr || '').trim() ? 'nameAr' : 'nameEn';
-                                        void triggerAiTranslate(
-                                          cat.id,
-                                          item,
-                                          sourceField,
-                                          item[sourceField],
-                                          true
-                                        );
-                                      }}
-                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 text-[10px] font-bold cursor-pointer disabled:opacity-60"
-                                    >
-                                      {translatingKey === `${item.id}:nameAr` ||
-                                      translatingKey === `${item.id}:nameEn` ? (
-                                        <Loader2 className="w-3 h-3 animate-spin" />
-                                      ) : (
-                                        <Sparkles className="w-3 h-3" />
-                                      )}
-                                      <span>{isRtl ? 'ترجمة الاسم بالـ AI' : 'AI Translate Name'}</span>
-                                    </button>
-                                  )}
-                                </div>
                                 <div
                                   className={`grid ${
                                     showArFields && showEnFields
@@ -3164,83 +2864,48 @@ export function ControlPanel({
                                   } gap-2`}
                                 >
                                   {showArFields && (
-                                    <input
-                                      type="text"
-                                      dir="rtl"
-                                      value={item.nameAr}
-                                      onChange={(e) => {
-                                        const val = e.target.value;
-                                        handleUpdateItem(cat.id, item.id, {
-                                          nameAr: val,
-                                        });
-                                        scheduleAutoTranslate(cat.id, item, 'nameAr', val);
-                                      }}
-                                      onBlur={() => {
-                                        if (showEnFields && !(item.nameEn || '').trim() && item.nameAr.trim()) {
-                                          void triggerAiTranslate(cat.id, item, 'nameAr', item.nameAr, true);
-                                        }
-                                      }}
-                                      placeholder={copy.itemNameAr}
-                                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-slate-50/60 text-xs font-ar focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
-                                    />
+                                    <div>
+                                      <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                                        {isRtl ? 'الاسم بالعربي' : 'Name (Arabic)'}
+                                      </label>
+                                      <input
+                                        type="text"
+                                        dir="rtl"
+                                        value={item.nameAr}
+                                        onChange={(e) => {
+                                          handleUpdateItem(cat.id, item.id, {
+                                            nameAr: e.target.value,
+                                          });
+                                        }}
+                                        placeholder={isRtl ? 'الاسم بالعربي' : 'Name in Arabic'}
+                                        className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-slate-50/60 text-xs font-ar focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
+                                      />
+                                    </div>
                                   )}
                                   {showEnFields && (
-                                    <input
-                                      type="text"
-                                      dir="ltr"
-                                      value={item.nameEn}
-                                      onChange={(e) => {
-                                        const val = e.target.value;
-                                        handleUpdateItem(cat.id, item.id, {
-                                          nameEn: val,
-                                        });
-                                        scheduleAutoTranslate(cat.id, item, 'nameEn', val);
-                                      }}
-                                      onBlur={() => {
-                                        if (showArFields && !(item.nameAr || '').trim() && item.nameEn.trim()) {
-                                          void triggerAiTranslate(cat.id, item, 'nameEn', item.nameEn, true);
-                                        }
-                                      }}
-                                      placeholder={copy.itemNameEn}
-                                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-slate-50/60 text-xs font-en focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
-                                    />
+                                    <div>
+                                      <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                                        {isRtl ? 'الاسم بالإنجليزي' : 'Name (English)'}
+                                      </label>
+                                      <input
+                                        type="text"
+                                        dir="ltr"
+                                        value={item.nameEn}
+                                        onChange={(e) => {
+                                          handleUpdateItem(cat.id, item.id, {
+                                            nameEn: e.target.value,
+                                          });
+                                        }}
+                                        placeholder={isRtl ? 'الاسم بالإنجليزي' : 'Name in English'}
+                                        className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-slate-50/60 text-xs font-en focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
+                                      />
+                                    </div>
                                   )}
                                 </div>
                               </div>
 
-                              {/* Optional Description Fields with 0 / 100 character counters + AI translate */}
+                              {/* Optional Description Fields with 0 / 100 character counters */}
                               <div className="space-y-1.5">
-                                {showArFields && showEnFields && (
-                                  <div className="flex items-center justify-end">
-                                    <button
-                                      type="button"
-                                      disabled={
-                                        translatingKey === `${item.id}:descAr` ||
-                                        translatingKey === `${item.id}:descEn`
-                                      }
-                                      onClick={() => {
-                                        const sourceField =
-                                          (item.descAr || '').trim() ? 'descAr' : 'descEn';
-                                        void triggerAiTranslate(
-                                          cat.id,
-                                          item,
-                                          sourceField,
-                                          item[sourceField] || '',
-                                          true
-                                        );
-                                      }}
-                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 text-[10px] font-bold cursor-pointer disabled:opacity-60"
-                                    >
-                                      {translatingKey === `${item.id}:descAr` ||
-                                      translatingKey === `${item.id}:descEn` ? (
-                                        <Loader2 className="w-3 h-3 animate-spin" />
-                                      ) : (
-                                        <Sparkles className="w-3 h-3" />
-                                      )}
-                                      <span>{isRtl ? 'ترجمة الوصف بالـ AI' : 'AI Translate Desc'}</span>
-                                    </button>
-                                  </div>
-                                )}
                                 <div
                                   className={`grid grid-cols-1 ${
                                     showArFields && showEnFields ? 'sm:grid-cols-2' : ''
@@ -3248,8 +2913,8 @@ export function ControlPanel({
                                 >
                                   {showArFields && (
                                     <div>
-                                      <div className="flex items-center justify-between text-[10px] font-semibold text-slate-500 mb-0.5">
-                                        <span>{copy.itemDescAr}</span>
+                                      <div className="flex items-center justify-between text-[10px] font-bold text-slate-600 mb-0.5">
+                                        <span>{isRtl ? 'الوصف بالعربي' : 'Description (Arabic)'}</span>
                                         <span className="tabular-nums">
                                           {(item.descAr || '').length} / 100
                                         </span>
@@ -3260,18 +2925,11 @@ export function ControlPanel({
                                         maxLength={100}
                                         value={item.descAr || ''}
                                         onChange={(e) => {
-                                          const val = e.target.value.slice(0, 100);
                                           handleUpdateItem(cat.id, item.id, {
-                                            descAr: val,
+                                            descAr: e.target.value.slice(0, 100),
                                           });
-                                          scheduleAutoTranslate(cat.id, item, 'descAr', val);
                                         }}
-                                        onBlur={() => {
-                                          if (showEnFields && !(item.descEn || '').trim() && (item.descAr || '').trim()) {
-                                            void triggerAiTranslate(cat.id, item, 'descAr', item.descAr, true);
-                                          }
-                                        }}
-                                        placeholder={copy.itemDescArPlaceholder}
+                                        placeholder={isRtl ? 'الوصف بالعربي' : 'Description in Arabic'}
                                         className="w-full p-2 rounded-lg border border-slate-200 bg-slate-50/60 text-xs font-ar resize-none focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
                                       />
                                     </div>
@@ -3279,8 +2937,8 @@ export function ControlPanel({
 
                                   {showEnFields && (
                                     <div>
-                                      <div className="flex items-center justify-between text-[10px] font-semibold text-slate-500 mb-0.5">
-                                        <span>{copy.itemDescEn}</span>
+                                      <div className="flex items-center justify-between text-[10px] font-bold text-slate-600 mb-0.5">
+                                        <span>{isRtl ? 'الوصف بالإنجليزي' : 'Description (English)'}</span>
                                         <span className="tabular-nums">
                                           {(item.descEn || '').length} / 100
                                         </span>
@@ -3291,60 +2949,17 @@ export function ControlPanel({
                                         maxLength={100}
                                         value={item.descEn || ''}
                                         onChange={(e) => {
-                                          const val = e.target.value.slice(0, 100);
                                           handleUpdateItem(cat.id, item.id, {
-                                            descEn: val,
+                                            descEn: e.target.value.slice(0, 100),
                                           });
-                                          scheduleAutoTranslate(cat.id, item, 'descEn', val);
                                         }}
-                                        onBlur={() => {
-                                          if (showArFields && !(item.descAr || '').trim() && (item.descEn || '').trim()) {
-                                            void triggerAiTranslate(cat.id, item, 'descEn', item.descEn, true);
-                                          }
-                                        }}
-                                        placeholder={copy.itemDescEnPlaceholder}
+                                        placeholder={isRtl ? 'الوصف بالإنجليزي' : 'Description in English'}
                                         className="w-full p-2 rounded-lg border border-slate-200 bg-slate-50/60 text-xs font-en resize-none focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
                                       />
                                     </div>
                                   )}
                                 </div>
                               </div>
-
-                              {translationSuggestions[item.id] && (
-                                <div className="px-2.5 py-2 rounded-lg bg-amber-50 border border-amber-200 flex items-center justify-between gap-2 text-[11px]">
-                                  <div className="min-w-0">
-                                    <span className="font-bold text-amber-900">
-                                      {isRtl ? 'اقتراح AI: ' : 'AI Suggestion: '}
-                                    </span>
-                                    <span className="text-amber-800 break-words">
-                                      {translationSuggestions[item.id].text}
-                                    </span>
-                                  </div>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      const sug = translationSuggestions[item.id];
-                                      handleUpdateItem(cat.id, item.id, {
-                                        [sug.targetField]: sug.text,
-                                      });
-                                      setTranslationSuggestions((prev) => {
-                                        const next = { ...prev };
-                                        delete next[item.id];
-                                        return next;
-                                      });
-                                    }}
-                                    className="px-2 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white font-bold shrink-0 cursor-pointer"
-                                  >
-                                    {isRtl ? 'تطبيق' : 'Apply'}
-                                  </button>
-                                </div>
-                              )}
-
-                              {translationError?.itemId === item.id && (
-                                <p className="text-[11px] font-semibold text-red-600">
-                                  {translationError.message}
-                                </p>
-                              )}
 
                               <div className="flex flex-wrap items-center gap-3">
                                 <div className="flex items-center gap-2">
@@ -3670,7 +3285,7 @@ export function ControlPanel({
                     customDomain: e.target.value,
                   }))
                 }
-                placeholder="khaled-menu.github.io"
+                placeholder="admin-menu.example.com"
                 className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
               />
             </div>
@@ -3804,55 +3419,6 @@ export function ControlPanel({
           {copy.autoSavedHint}
         </p>
       </div>
-
-      {/* 10-Slot Google Reviews Modal */}
-      {reviewsModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/65 backdrop-blur-xs"
-          onClick={() => setReviewsModalOpen(false)}
-        >
-          <div
-            className="w-full max-w-3xl max-h-[92vh] rounded-2xl bg-slate-50 shadow-2xl border border-slate-200 flex flex-col overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-3.5 bg-white border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
-              <div className="flex items-center gap-2">
-                <Star className="w-5 h-5 text-amber-500 fill-amber-400 shrink-0" />
-                <span className="text-sm sm:text-base font-extrabold text-slate-900">
-                  {isRtl ? 'تقييمات جوجل مابس (10 خانات)' : 'Google Maps Reviews (10 Slots)'}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setReviewsModalOpen(false)}
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-4 sm:p-5">
-              <GoogleReviewsManager
-                menu={menu}
-                lang={lang}
-                saving={reviewsSaving}
-                savedAt={reviewsSavedAt}
-                onUpdateReviews={async (patch, immediate) => {
-                  onChangeMenu((prev) => ({ ...prev, ...patch }));
-                  if (onSaveGoogleReviews) {
-                    if (immediate) setReviewsSaving(true);
-                    try {
-                      await onSaveGoogleReviews(patch, immediate);
-                      setReviewsSavedAt(Date.now());
-                    } finally {
-                      if (immediate) setReviewsSaving(false);
-                    }
-                  }
-                }}
-              />
-            </div>
-          </div>
-        </div>
-      )}
     </aside>
   );
 }

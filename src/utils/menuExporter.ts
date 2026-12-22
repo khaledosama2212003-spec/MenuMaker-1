@@ -1,7 +1,7 @@
 import { Language, MenuData, ThemeId } from '../types/menu';
 import { MENU_THEMES } from './themes';
 import { getCopy } from './i18n';
-import { optimizeCloudinaryUrl } from './cloudinary';
+import { normalizeMediaUrl } from './r2Media';
 
 function loadImage(src: string): Promise<HTMLImageElement | null> {
   if (!src) return Promise.resolve(null);
@@ -10,7 +10,7 @@ function loadImage(src: string): Promise<HTMLImageElement | null> {
     img.crossOrigin = 'anonymous';
     img.onload = () => resolve(img);
     img.onerror = () => resolve(null);
-    img.src = optimizeCloudinaryUrl(src);
+    img.src = normalizeMediaUrl(src);
   });
 }
 

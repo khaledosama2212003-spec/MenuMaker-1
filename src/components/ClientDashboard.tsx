@@ -1,16 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
-  AlertTriangle,
   Banknote,
   Check,
   CheckCircle2,
   ClipboardList,
   Copy,
-  Database,
-  Download,
   ExternalLink,
-  Eye,
   LayoutGrid,
   Lock,
   LogOut,
@@ -28,25 +24,18 @@ import {
   RotateCcw,
   Search,
   ShoppingBag,
-  Sliders,
-  Sparkles,
-  Star,
   Trash2,
   Truck,
-  Upload,
   UserCheck,
   Wrench,
   X,
 } from 'lucide-react';
 import {
-  GoogleReviewSlot,
   Language,
   MenuData,
   MenuOrder,
   MenuStatus,
-  MenuTemplate,
   OrderStatus,
-  RestaurantTypeId,
   SelectiveColorPartKey,
   TemplateColors,
   TemplateSettings,
@@ -59,48 +48,32 @@ import {
   COLOR_PALETTES_LIBRARY,
   ColorPalettePreset,
   buildDefaultTemplateSettings,
-  resolveTemplateSettingsForTemplate,
 } from '../utils/themeLibrary';
 import { SELECTIVE_COLOR_PARTS } from '../utils/colorUtils';
-import {
-  READY_TEMPLATES,
-  RESTAURANT_TYPES,
-  getPresetByType,
-} from '../utils/restaurantPresets';
 import {
   checkMenuLinkHealth,
   getTrashDaysRemaining,
 } from '../utils/shortLink';
 import {
   AdminAuthStatus,
-  BackupReminderStatus,
-  apiDismissBackupReminder,
-  apiDownloadBackupSql,
   apiFetchOrders,
   apiGetAdminStatus,
-  apiGetBackupStatus,
-  apiRestoreBackupSql,
+  apiUpdateAdminAccount,
   apiUpdateOrderStatus,
 } from '../utils/apiClient';
 import { buildSocialWhatsAppUrl } from '../utils/phone';
 import { LanguageSwitch } from './LanguageSwitch';
 import { CustomerMenuView } from './CustomerMenuView';
-import { TemplateCustomizerModal } from './TemplateCustomizerModal';
 import { SelectivePartColorsEditor } from './SelectivePartColorsEditor';
-import {
-  GoogleReviewsManager,
-} from './GoogleReviewsManager';
 
 interface ClientDashboardProps {
   clients: MenuData[];
   trashedMenus: TrashedMenuItem[];
   deleteSuccessMsg: string | null;
-  templateSettingsMap: Record<string, TemplateSettings>;
   lang: Language;
   onChangeLang: (lang: Language) => void;
   onOpenEditor: (clientId: string) => void;
-  onCreateFromType: (typeId: RestaurantTypeId) => void;
-  onCreateFromTemplate: (template: MenuTemplate) => void;
+  onCreateNewMenu: () => void;
   onDuplicateClient: (clientId: string) => void;
   onChangeClientMenuStatus: (
     clientId: string,
@@ -115,10 +88,6 @@ interface ClientDashboardProps {
     repaired: boolean;
   };
   onOpenClientQr: (client: MenuData) => void;
-  onSaveTemplateSettings: (
-    templateId: string,
-    settings: TemplateSettings
-  ) => Promise<void> | void;
   onApplyPaletteToClient: (
     clientKey: string,
     palette: ColorPalettePreset
@@ -127,23 +96,13 @@ interface ClientDashboardProps {
     clientKey: string,
     colors: TemplateColors
   ) => Promise<void> | void;
-  onSaveClientGoogleReviews?: (
-    clientKey: string,
-    patch: {
-      googleReviewsEnabled?: boolean;
-      googleMapsReviewLinks?: string[];
-      googleReviewSlots?: GoogleReviewSlot[];
-    },
-    immediate?: boolean
-  ) => Promise<void> | void;
-  onBackupRestored: () => Promise<void> | void;
   onUpdateOwnerPassword: (
     password: string
   ) => Promise<{ ok: boolean; error?: string }>;
   onLockOwner: () => void;
 }
 
-type DashboardTab = 'clients' | 'orders' | 'templates' | 'themes' | 'reviews';
+type DashboardTab = 'clients' | 'orders' | 'themes';
 
 const ORDER_STATUS_META: Record<
   OrderStatus,
@@ -180,12 +139,10 @@ export function ClientDashboard({
   clients,
   trashedMenus,
   deleteSuccessMsg,
-  templateSettingsMap,
   lang,
   onChangeLang,
   onOpenEditor,
-  onCreateFromType,
-  onCreateFromTemplate,
+  onCreateNewMenu,
   onDuplicateClient,
   onChangeClientMenuStatus,
   onDeleteClients,
@@ -193,11 +150,8 @@ export function ClientDashboard({
   onPermanentDelete,
   onFixClientLink,
   onOpenClientQr,
-  onSaveTemplateSettings,
   onApplyPaletteToClient,
   onApplyCustomColorsToClient,
-  onSaveClientGoogleReviews,
-  onBackupRestored,
   onUpdateOwnerPassword,
   onLockOwner,
 }: ClientDashboardProps) {
@@ -210,11 +164,6 @@ export function ClientDashboard({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<string[] | null>(null);
 
-  const [showTypePicker, setShowTypePicker] = useState(false);
-  const [previewTemplate, setPreviewTemplate] = useState<MenuTemplate | null>(null);
-  const [customizingTemplate, setCustomizingTemplate] = useState<MenuTemplate | null>(
-    null
-  );
   const [themesViewMode, setThemesViewMode] = useState<'selective' | 'palettes'>(
     'selective'
   );
@@ -240,24 +189,19 @@ export function ClientDashboard({
   });
   const [selectiveSaving, setSelectiveSaving] = useState(false);
   const [selectiveSavedNotice, setSelectiveSavedNotice] = useState(false);
-  const [reviewsSaving, setReviewsSaving] = useState(false);
-  const [reviewsSavedAt, setReviewsSavedAt] = useState<number | null>(null);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [fixingNoticeId, setFixingNoticeId] = useState<string | null>(null);
 
+  const [newAdminEmail, setNewAdminEmail] = useState('');
+  const [currentAdminPw, setCurrentAdminPw] = useState('');
   const [newOwnerPw, setNewOwnerPw] = useState('');
+  const [confirmNewOwnerPw, setConfirmNewOwnerPw] = useState('');
+  const [accountSaving, setAccountSaving] = useState(false);
   const [pwSaved, setPwSaved] = useState(false);
   const [pwError, setPwError] = useState<string | null>(null);
 
-  const [backupStatus, setBackupStatus] = useState<BackupReminderStatus | null>(null);
   const [adminStatus, setAdminStatus] = useState<AdminAuthStatus | null>(null);
-  const [downloadingBackup, setDownloadingBackup] = useState(false);
-  const [restoringBackup, setRestoringBackup] = useState(false);
-  const [pendingRestoreFile, setPendingRestoreFile] = useState<{
-    filename: string;
-    sql: string;
-  } | null>(null);
   const [statusUpdatingId, setStatusUpdatingId] = useState<string | null>(null);
   const [statusToastMsg, setStatusToastMsg] = useState<{
     type: 'success' | 'error';
@@ -270,12 +214,6 @@ export function ClientDashboard({
   const [orderSearchQuery, setOrderSearchQuery] = useState('');
   const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
   const [printingOrder, setPrintingOrder] = useState<MenuOrder | null>(null);
-
-  const [backupBannerMsg, setBackupBannerMsg] = useState<{
-    type: 'success' | 'error';
-    text: string;
-  } | null>(null);
-  const restoreFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadOrdersList = async () => {
     setOrdersLoading(true);
@@ -313,9 +251,6 @@ export function ClientDashboard({
 
   useEffect(() => {
     let active = true;
-    apiGetBackupStatus().then((status) => {
-      if (active && status) setBackupStatus(status);
-    });
     apiGetAdminStatus()
       .then((st) => {
         if (active) setAdminStatus(st);
@@ -468,125 +403,86 @@ export function ClientDashboard({
     setPendingDeleteIds(null);
   };
 
-  const handleSavePassword = async (e: React.FormEvent) => {
+  const handleSaveAdminAccount = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = newOwnerPw.trim();
-    if (!trimmed) return;
-    if (trimmed.length < 6) {
-      setPwError(copy.ownerPasswordMinLength);
-      return;
-    }
     setPwError(null);
-    const result = await onUpdateOwnerPassword(trimmed);
-    if (!result.ok) {
-      setPwError(result.error || 'Failed to update password');
+    setPwSaved(false);
+
+    const currentPw = currentAdminPw.trim();
+    const nextEmail = newAdminEmail.trim().toLowerCase();
+    const nextPw = newOwnerPw.trim();
+    const confirmPw = confirmNewOwnerPw.trim();
+    const currentEmail = (adminStatus?.owner?.email || '').trim().toLowerCase();
+
+    if (!currentPw) {
+      setPwError(
+        isRtl ? 'اكتب الباسورد الحالي للتأكيد' : 'Enter your current password to confirm'
+      );
       return;
     }
-    setNewOwnerPw('');
-    setPwSaved(true);
-    setTimeout(() => setPwSaved(false), 2000);
-  };
 
-  const handleDownloadBackup = async () => {
-    setDownloadingBackup(true);
-    setBackupBannerMsg(null);
-    try {
-      const { filename, sql } = await apiDownloadBackupSql();
-      const blob = new Blob([sql], { type: 'application/sql;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-
-      setBackupBannerMsg({
-        type: 'success',
-        text: copy.backupDownloadedSuccess,
-      });
-      const updatedStatus = await apiGetBackupStatus();
-      if (updatedStatus) setBackupStatus(updatedStatus);
-      setTimeout(() => setBackupBannerMsg(null), 4000);
-    } catch (err: any) {
-      setBackupBannerMsg({
-        type: 'error',
-        text: err?.message || 'Backup download failed',
-      });
-    } finally {
-      setDownloadingBackup(false);
+    const emailChanged = Boolean(nextEmail) && nextEmail !== currentEmail;
+    if (nextEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) {
+      setPwError(isRtl ? 'الإيميل الجديد غير صالح' : 'Invalid new email address');
+      return;
     }
-  };
 
-  const handleSelectRestoreFile = async (
-    e: React.ChangeEvent<HTMLInputElement>
-  ) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const sql = await file.text();
-      setBackupBannerMsg(null);
-      setPendingRestoreFile({ filename: file.name, sql });
-    } catch {
-      setBackupBannerMsg({
-        type: 'error',
-        text: 'Failed to read .sql file',
-      });
+    if (nextPw) {
+      if (nextPw.length < 6) {
+        setPwError(
+          isRtl
+            ? 'الباسورد الجديد لازم يكون 6 أحرف على الأقل'
+            : copy.ownerPasswordMinLength
+        );
+        return;
+      }
+      if (confirmPw !== nextPw) {
+        setPwError(
+          isRtl
+            ? 'تأكيد الباسورد الجديد مش مطابق'
+            : 'New password confirmation does not match'
+        );
+        return;
+      }
     }
-  };
 
-  const handleConfirmRestoreBackup = async () => {
-    if (!pendingRestoreFile) return;
-    setRestoringBackup(true);
-    setBackupBannerMsg(null);
-    try {
-      await apiRestoreBackupSql(pendingRestoreFile.sql);
-      setPendingRestoreFile(null);
-      await onBackupRestored();
-      const updatedStatus = await apiGetBackupStatus();
-      if (updatedStatus) setBackupStatus(updatedStatus);
-      setBackupBannerMsg({
-        type: 'success',
-        text: copy.backupRestoredSuccess,
-      });
-      setTimeout(() => setBackupBannerMsg(null), 5000);
-    } catch (err: any) {
-      setBackupBannerMsg({
-        type: 'error',
-        text: err?.message || 'Backup restore failed',
-      });
-      setPendingRestoreFile(null);
-    } finally {
-      setRestoringBackup(false);
-    }
-  };
-
-  const handleDismissReminder = async () => {
-    const res = await apiDismissBackupReminder();
-    if (res.ok) {
-      setBackupStatus((prev) =>
-        prev
-          ? {
-              ...prev,
-              shouldRemind: false,
-              dismissedUntil: res.dismissedUntil || null,
-            }
-          : prev
+    if (!emailChanged && !nextPw) {
+      setPwError(
+        isRtl
+          ? 'اكتب إيميل جديد أو باسورد جديد للتعديل'
+          : 'Enter a new email or new password to update'
       );
+      return;
+    }
+
+    setAccountSaving(true);
+    try {
+      const result = await apiUpdateAdminAccount({
+        newEmail: emailChanged ? nextEmail : undefined,
+        currentPassword: currentPw,
+        newPassword: nextPw || undefined,
+        confirmPassword: nextPw ? confirmPw : undefined,
+      });
+      if (!result.ok) {
+        setPwError(
+          result.error ||
+            (isRtl ? 'فشل تحديث بيانات الحساب' : 'Failed to update admin account')
+        );
+        return;
+      }
+      setNewAdminEmail('');
+      setCurrentAdminPw('');
+      setNewOwnerPw('');
+      setConfirmNewOwnerPw('');
+      setPwSaved(true);
+      // Force logout immediately so user logs in again with the new credentials stored in D1
+      setTimeout(() => {
+        onLockOwner();
+      }, 650);
+    } finally {
+      setAccountSaving(false);
     }
   };
-
-  const templateGroups: Array<{
-    key: MenuTemplate['group'];
-    label: string;
-  }> = [
-    { key: 'restaurants', label: copy.groupRestaurants },
-    { key: 'cafes', label: copy.groupCafes },
-    { key: 'fast-food', label: copy.groupFastFood },
-    { key: 'sweets', label: copy.groupSweets },
-  ];
 
   return (
     <div
@@ -603,7 +499,7 @@ export function ClientDashboard({
           </span>
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-900 text-xs font-extrabold whitespace-nowrap">
             <UserCheck className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-            <span>{isRtl ? 'أهلا بيك يا خالد' : 'Welcome, Khaled'}</span>
+            <span>{isRtl ? 'أهلا بيك يا Admin' : 'Welcome, Admin'}</span>
           </span>
         </div>
 
@@ -641,17 +537,6 @@ export function ClientDashboard({
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab('templates')}
-            className={`px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-              activeTab === 'templates'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            {copy.navTemplates}
-          </button>
-          <button
-            type="button"
             onClick={() => setActiveTab('themes')}
             className={`px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
               activeTab === 'themes'
@@ -660,18 +545,6 @@ export function ClientDashboard({
             }`}
           >
             {copy.navThemeLibrary}
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('reviews')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-              activeTab === 'reviews'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-400 shrink-0" />
-            <span>{isRtl ? 'تقييمات جوجل' : 'Google Reviews'}</span>
           </button>
         </nav>
 
@@ -755,38 +628,6 @@ export function ClientDashboard({
         {/* TAB 1: MULTI-CLIENT DASHBOARD + TRASH */}
         {activeTab === 'clients' && (
           <div className="space-y-6">
-            {/* 30-Day Red Notification Banner */}
-            {backupStatus?.shouldRemind && (
-              <div
-                role="alert"
-                className="rounded-2xl bg-red-600 text-white p-4 shadow-md border border-red-700 flex flex-wrap items-center justify-between gap-3"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <AlertTriangle className="w-5 h-5 shrink-0 text-white" />
-                  <p className="text-sm font-extrabold">
-                    {copy.backupReminderMessage}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={handleDownloadBackup}
-                    disabled={downloadingBackup}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-red-50 text-red-700 text-xs font-extrabold cursor-pointer whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5 shrink-0" />
-                    <span>{copy.downloadBackupBtn}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleDismissReminder}
-                    className="px-3.5 py-2 rounded-xl bg-red-800/80 hover:bg-red-900 text-white border border-red-400/40 text-xs font-bold cursor-pointer whitespace-nowrap"
-                  >
-                    {copy.dismissFor7DaysBtn}
-                  </button>
-                </div>
-              </div>
-            )}
 
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
@@ -816,7 +657,7 @@ export function ClientDashboard({
 
                 <button
                   type="button"
-                  onClick={() => setShowTypePicker(true)}
+                  onClick={onCreateNewMenu}
                   className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-extrabold shadow-sm transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Plus className="w-4 h-4 shrink-0" />
@@ -824,79 +665,6 @@ export function ClientDashboard({
                 </button>
               </div>
             </div>
-
-            {/* Turso SQL Database Backup & Restore Bar */}
-            <div className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4 shadow-xs">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-10 h-10 rounded-xl bg-slate-900 text-white flex items-center justify-center shrink-0">
-                  <Database className="w-5 h-5" />
-                </div>
-                <div className="min-w-0">
-                  <h2 className="text-sm font-extrabold text-slate-900">
-                    {copy.backupSectionTitle}
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                    {backupStatus?.lastBackupAt
-                      ? `${copy.lastBackupLabel} ${backupStatus.lastBackupAt.slice(0, 10)}`
-                      : copy.noBackupYetLabel}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                <input
-                  ref={restoreFileInputRef}
-                  type="file"
-                  accept=".sql,text/sql,text/plain"
-                  onChange={handleSelectRestoreFile}
-                  className="hidden"
-                />
-                <button
-                  type="button"
-                  onClick={handleDownloadBackup}
-                  disabled={downloadingBackup || restoringBackup}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs sm:text-sm font-extrabold transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Download className="w-4 h-4 shrink-0" />
-                  <span>
-                    {downloadingBackup
-                      ? copy.downloadingBackup
-                      : copy.downloadBackupBtn}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => restoreFileInputRef.current?.click()}
-                  disabled={downloadingBackup || restoringBackup}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-900 text-xs sm:text-sm font-extrabold transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Upload className="w-4 h-4 shrink-0" />
-                  <span>
-                    {restoringBackup
-                      ? copy.restoringBackup
-                      : copy.restoreBackupBtn}
-                  </span>
-                </button>
-              </div>
-            </div>
-
-            {backupBannerMsg && (
-              <div
-                className={`px-4 py-3 rounded-xl border text-sm font-extrabold flex items-center gap-2 ${
-                  backupBannerMsg.type === 'success'
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                    : 'bg-red-50 border-red-200 text-red-800'
-                }`}
-              >
-                {backupBannerMsg.type === 'success' ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                ) : (
-                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-                )}
-                <span>{backupBannerMsg.text}</span>
-              </div>
-            )}
 
             {deleteSuccessMsg && (
               <div className="px-4 py-3 rounded-xl bg-emerald-50 border border-emerald-200 text-sm font-extrabold text-emerald-800 flex items-center gap-2">
@@ -1055,13 +823,15 @@ export function ClientDashboard({
                         {filteredClients.map((client) => {
                           const code = client.shortCode || 'menu';
                           const health = checkMenuLinkHealth(client, clients);
-                          const preset = getPresetByType(
-                            client.restaurantType || 'restaurant'
-                          );
                           const clientMenuStatus = resolveMenuStatus(client);
                           const isActive = clientMenuStatus === 'active';
                           const clientKey = client.id || code;
                           const isChecked = selectedIds.includes(clientKey);
+                          const catCount = client.categories?.length || 0;
+                          const itemCount = (client.categories || []).reduce(
+                            (sum, c) => sum + (c.items?.length || 0),
+                            0
+                          );
 
                           return (
                             <tr
@@ -1106,8 +876,9 @@ export function ClientDashboard({
                                 </div>
                               </td>
 
-                              <td className="py-3.5 px-4 text-xs font-semibold text-slate-700 whitespace-nowrap">
-                                {isRtl ? preset.labelAr : preset.labelEn}
+                              <td className="py-3.5 px-4 text-xs font-semibold text-slate-700 whitespace-nowrap tabular-nums">
+                                {catCount} {isRtl ? 'أقسام' : 'cats'} · {itemCount}{' '}
+                                {isRtl ? 'صنف' : 'items'}
                               </td>
 
                               {/* Link Health Check Column */}
@@ -1306,30 +1077,85 @@ export function ClientDashboard({
               </>
             )}
 
-            {/* Owner Password Update Card */}
+            {/* Admin Account Section (حساب الأدمن - محفوظ في Cloudflare D1) */}
             <form
-              onSubmit={handleSavePassword}
-              className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3"
+              onSubmit={handleSaveAdminAccount}
+              className="rounded-2xl bg-white border border-slate-200 p-5 sm:p-6 space-y-4"
             >
-              <div className="flex items-center gap-2.5">
-                <Lock className="w-4 h-4 text-slate-600 shrink-0" />
-                <div>
-                  <span className="text-xs sm:text-sm font-bold text-slate-800">
-                    {copy.changePasswordLabel}
-                  </span>
-                  {pwError && (
-                    <p className="text-xs font-bold text-red-600 mt-0.5">
-                      {pwError}
+              <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-slate-900 text-white flex items-center justify-center shrink-0">
+                    <Lock className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
+                      {isRtl ? 'حساب الأدمن' : 'Admin Account'}
+                    </h3>
+                    <p className="text-[11px] sm:text-xs text-slate-500">
+                      {isRtl
+                        ? 'بيتحفظ مباشرة في Cloudflare D1 مشفر. بعد الحفظ هيخرجك وتدخل بالبيانات الجديدة.'
+                        : 'Saved hashed directly to Cloudflare D1. You will be logged out after saving.'}
                     </p>
-                  )}
+                  </div>
                 </div>
               </div>
-              {adminStatus?.envPasswordSet ? (
-                <span className="text-xs font-semibold text-slate-500">
-                  {copy.ownerPasswordEnvManaged}
-                </span>
-              ) : (
-                <div className="flex items-center gap-2">
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    {isRtl ? 'الإيميل الحالي' : 'Current Email'}
+                  </label>
+                  <input
+                    type="email"
+                    dir="ltr"
+                    readOnly
+                    value={adminStatus?.owner?.email || ''}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-100 text-xs sm:text-sm font-semibold text-slate-600 cursor-not-allowed"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    {isRtl ? 'إيميل جديد' : 'New Email'}
+                  </label>
+                  <input
+                    type="email"
+                    dir="ltr"
+                    value={newAdminEmail}
+                    onChange={(e) => {
+                      setNewAdminEmail(e.target.value);
+                      if (pwError) setPwError(null);
+                    }}
+                    placeholder="new-admin@example.com"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    {isRtl ? 'الباسورد الحالي للتأكيد' : 'Current Password (Required)'}{' '}
+                    <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="password"
+                    dir="ltr"
+                    required
+                    value={currentAdminPw}
+                    onChange={(e) => {
+                      setCurrentAdminPw(e.target.value);
+                      if (pwError) setPwError(null);
+                    }}
+                    placeholder={isRtl ? 'اكتب الباسورد الحالي' : 'Enter current password'}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900"
+                  />
+                </div>
+
+                <div className="hidden md:block" />
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    {isRtl ? 'باسورد جديد' : 'New Password'}
+                  </label>
                   <input
                     type="password"
                     dir="ltr"
@@ -1338,140 +1164,59 @@ export function ClientDashboard({
                       setNewOwnerPw(e.target.value);
                       if (pwError) setPwError(null);
                     }}
-                    placeholder={copy.ownerPasswordPlaceholder}
-                    className="h-9 px-3 rounded-lg border border-slate-200 bg-slate-50 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900"
+                    placeholder={isRtl ? '6 أحرف على الأقل (اختياري)' : 'Min 6 characters (optional)'}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900"
                   />
-                  <button
-                    type="submit"
-                    className="h-9 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
-                  >
-                    {pwSaved ? copy.passwordSaved : copy.savePasswordBtn}
-                  </button>
                 </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    {isRtl ? 'تأكيد الباسورد الجديد' : 'Confirm New Password'}
+                  </label>
+                  <input
+                    type="password"
+                    dir="ltr"
+                    value={confirmNewOwnerPw}
+                    onChange={(e) => {
+                      setConfirmNewOwnerPw(e.target.value);
+                      if (pwError) setPwError(null);
+                    }}
+                    placeholder={isRtl ? 'أعد كتابة الباسورد الجديد' : 'Re-enter new password'}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900"
+                  />
+                </div>
+              </div>
+
+              {pwError && (
+                <p className="text-xs font-bold text-red-600 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                  {pwError}
+                </p>
               )}
+
+              {pwSaved && (
+                <p className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
+                  {isRtl
+                    ? 'تم حفظ بيانات الحساب في D1 بنجاح — جاري تسجيل الخروج لتدخل بالبيانات الجديدة...'
+                    : 'Saved to D1 — logging you out to sign in with your new credentials...'}
+                </p>
+              )}
+
+              <div className="flex justify-end pt-1">
+                <button
+                  type="submit"
+                  disabled={accountSaving}
+                  className="h-10 px-6 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs sm:text-sm font-bold cursor-pointer whitespace-nowrap"
+                >
+                  {accountSaving
+                    ? isRtl
+                      ? 'جاري الحفظ...'
+                      : 'Saving...'
+                    : isRtl
+                    ? 'حفظ'
+                    : 'Save'}
+                </button>
+              </div>
             </form>
-          </div>
-        )}
-
-        {/* TAB 2: 12 READY TEMPLATES */}
-        {activeTab === 'templates' && (
-          <div className="space-y-8">
-            <div>
-              <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900">
-                {copy.templatesTitle}
-              </h1>
-              <p className="mt-1 text-sm text-slate-600">{copy.templatesSubtitle}</p>
-            </div>
-
-            {templateGroups.map((grp) => {
-              const items = READY_TEMPLATES.filter((t) => t.group === grp.key);
-              return (
-                <section key={grp.key} className="space-y-4">
-                  <h2 className="text-lg font-extrabold text-slate-900 border-b border-slate-200 pb-2">
-                    {grp.label}
-                  </h2>
-
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-                    {items.map((tpl) => {
-                      const tTheme = MENU_THEMES[tpl.theme];
-                      return (
-                        <div
-                          key={tpl.id}
-                          className="rounded-2xl bg-white border border-slate-200 overflow-hidden flex flex-col justify-between shadow-xs"
-                        >
-                          <div>
-                            <div
-                              className="p-5 border-b"
-                              style={{
-                                backgroundColor: tTheme.canvasBg,
-                                borderColor: tTheme.borderColor,
-                              }}
-                            >
-                              <div className="flex items-center justify-between gap-2 mb-3">
-                                <span
-                                  className="w-7 h-7 rounded-lg border border-black/15 flex items-center justify-center"
-                                  style={{ backgroundColor: tTheme.swatchPrimary }}
-                                >
-                                  <span
-                                    className="w-3.5 h-3.5 rounded-full"
-                                    style={{ backgroundColor: tTheme.swatchSecondary }}
-                                  />
-                                </span>
-                                <span
-                                  className="text-xs font-bold"
-                                  style={{ color: tTheme.accentBg }}
-                                >
-                                  {tpl.categories.length}{' '}
-                                  {isRtl ? 'أقسام جاهزة' : 'Categories'}
-                                </span>
-                              </div>
-
-                              <h3
-                                className="text-lg font-extrabold"
-                                style={{ color: tTheme.textPrimary }}
-                              >
-                                {isRtl ? tpl.nameAr : tpl.nameEn}
-                              </h3>
-                              <p
-                                className="mt-1 text-xs leading-relaxed"
-                                style={{ color: tTheme.textSecondary }}
-                              >
-                                {isRtl ? tpl.subtitleAr : tpl.subtitleEn}
-                              </p>
-                            </div>
-
-                            <div className="p-4 text-xs text-slate-600 space-y-1">
-                              {tpl.categories.map((cat) => (
-                                <div
-                                  key={cat.id}
-                                  className="flex items-center justify-between"
-                                >
-                                  <span className="font-semibold text-slate-800">
-                                    {isRtl ? cat.nameAr : cat.nameEn}
-                                  </span>
-                                  <span className="tabular-nums text-slate-400">
-                                    {cat.items.length} {copy.dishesCount}
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-
-                          <div className="p-4 pt-0 grid grid-cols-3 gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => setPreviewTemplate(tpl)}
-                              className="py-2 px-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-800 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
-                            >
-                              <Eye className="w-3.5 h-3.5 shrink-0" />
-                              <span className="truncate">{copy.previewTemplateBtn}</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => setCustomizingTemplate(tpl)}
-                              className="py-2 px-2 rounded-xl border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-900 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
-                            >
-                              <Sliders className="w-3.5 h-3.5 shrink-0" />
-                              <span className="truncate">{copy.customizeTemplateBtn}</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => onCreateFromTemplate(tpl)}
-                              className="py-2 px-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
-                            >
-                              <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                              <span className="truncate">{copy.useTemplateBtn}</span>
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              );
-            })}
           </div>
         )}
 
@@ -1828,71 +1573,6 @@ export function ClientDashboard({
           </div>
         )}
 
-        {/* TAB 4: GOOGLE REVIEWS (EXACTLY 10 SLOTS, 100% FREE NO API) */}
-        {activeTab === 'reviews' && (
-          <div className="space-y-5 max-w-4xl mx-auto">
-            {clients.length > 0 && (
-              <div className="rounded-2xl bg-white border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-3 shadow-xs">
-                <div className="flex items-center gap-2">
-                  <Star className="w-4 h-4 text-amber-500 fill-amber-400 shrink-0" />
-                  <span className="text-xs sm:text-sm font-extrabold text-slate-900">
-                    {isRtl ? 'اختر المطعم لإدارة تقييمات جوجل:' : 'Select restaurant:'}
-                  </span>
-                </div>
-                <select
-                  value={
-                    paletteTargetClientKey ||
-                    clients[0].id ||
-                    clients[0].shortCode ||
-                    ''
-                  }
-                  onChange={(e) => setPaletteTargetClientKey(e.target.value)}
-                  className="h-9 px-3 rounded-lg border border-slate-200 bg-slate-50 text-xs sm:text-sm font-bold text-slate-900"
-                >
-                  {clients.map((c) => {
-                    const key = c.id || c.shortCode || '';
-                    return (
-                      <option key={key} value={key}>
-                        {isRtl
-                          ? c.restaurantNameAr || c.restaurantNameEn
-                          : c.restaurantNameEn || c.restaurantNameAr}
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
-            )}
-
-            {resolvedTargetClient ? (
-              <GoogleReviewsManager
-                menu={resolvedTargetClient}
-                lang={lang}
-                saving={reviewsSaving}
-                savedAt={reviewsSavedAt}
-                onUpdateReviews={async (patch, immediate) => {
-                  const targetKey =
-                    resolvedTargetClient.id ||
-                    resolvedTargetClient.shortCode ||
-                    '';
-                  if (!targetKey || !onSaveClientGoogleReviews) return;
-                  if (immediate) setReviewsSaving(true);
-                  try {
-                    await onSaveClientGoogleReviews(targetKey, patch, immediate);
-                    setReviewsSavedAt(Date.now());
-                  } finally {
-                    if (immediate) setReviewsSaving(false);
-                  }
-                }}
-              />
-            ) : (
-              <div className="rounded-2xl bg-white border border-slate-200 p-8 text-center text-sm font-semibold text-slate-600">
-                {isRtl
-                  ? 'أضف مطعماً أولاً لإدارة تقييمات جوجل مابس.'
-                  : 'Create a restaurant menu first to manage Google Reviews.'}
-              </div>
-            )}
-          </div>
-        )}
         {/* TAB: WHATSAPP ORDERS MANAGEMENT */}
         {activeTab === 'orders' && (
           <div className="space-y-5">
@@ -2314,211 +1994,6 @@ export function ClientDashboard({
             </div>
           </div>
         </div>
-      )}
-
-      {/* Restore SQL Backup Confirmation Popup */}
-      {pendingRestoreFile && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-xs"
-          onClick={() => !restoringBackup && setPendingRestoreFile(null)}
-        >
-          <div
-            className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl border border-slate-200 space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start gap-3">
-              <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
-              <div className="space-y-1.5">
-                <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
-                  {copy.restoreConfirmTitle}
-                </h2>
-                <p
-                  dir="ltr"
-                  className="inline-block px-2.5 py-1 rounded-lg bg-slate-100 text-xs font-mono text-slate-700"
-                >
-                  {pendingRestoreFile.filename}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2.5 pt-2">
-              <button
-                type="button"
-                disabled={restoringBackup}
-                onClick={() => setPendingRestoreFile(null)}
-                className="px-4 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
-              >
-                {copy.cancel}
-              </button>
-              <button
-                type="button"
-                disabled={restoringBackup}
-                onClick={handleConfirmRestoreBackup}
-                className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-extrabold cursor-pointer"
-              >
-                {restoringBackup ? copy.restoringBackup : copy.restoreConfirmBtn}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Restaurant Type Selector (12 Types) for New Client */}
-      {showTypePicker && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-xs"
-          onClick={() => setShowTypePicker(false)}
-        >
-          <div
-            className="w-full max-w-2xl max-h-[88vh] rounded-2xl bg-white text-slate-900 shadow-2xl border border-slate-200 flex flex-col overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between gap-3">
-              <div>
-                <h2 className="text-lg font-extrabold text-slate-900">
-                  {copy.newClientModalTitle}
-                </h2>
-                <p className="text-xs text-slate-500">{copy.chooseTypeStep}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowTypePicker(false)}
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-5 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 gap-3">
-              {RESTAURANT_TYPES.map((rt) => {
-                const rtTheme = MENU_THEMES[rt.defaultTheme];
-                return (
-                  <button
-                    key={rt.id}
-                    type="button"
-                    onClick={() => {
-                      setShowTypePicker(false);
-                      onCreateFromType(rt.id);
-                    }}
-                    className="p-3.5 rounded-xl border border-slate-200 hover:border-slate-900 hover:bg-slate-50 text-start transition-all cursor-pointer flex flex-col gap-2"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span
-                        className="w-6 h-6 rounded-lg border border-black/15 flex items-center justify-center"
-                        style={{ backgroundColor: rtTheme.swatchPrimary }}
-                      >
-                        <span
-                          className="w-3 h-3 rounded-full"
-                          style={{ backgroundColor: rtTheme.swatchSecondary }}
-                        />
-                      </span>
-                      <span className="text-[11px] text-slate-400 tabular-nums">
-                        {rt.categories.length} {isRtl ? 'أقسام' : 'cats'}
-                      </span>
-                    </div>
-                    <span className="text-sm font-extrabold text-slate-900">
-                      {isRtl ? rt.labelAr : rt.labelEn}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Preview Template before choosing */}
-      {previewTemplate && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/75 backdrop-blur-xs"
-          onClick={() => setPreviewTemplate(null)}
-        >
-          <div
-            className="w-full max-w-4xl max-h-[92vh] rounded-2xl bg-white overflow-hidden flex flex-col shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-3.5 bg-white border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
-              <span className="font-extrabold text-sm sm:text-base text-slate-900 truncate">
-                {isRtl ? previewTemplate.nameAr : previewTemplate.nameEn}
-              </span>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const tpl = previewTemplate;
-                    setPreviewTemplate(null);
-                    onCreateFromTemplate(tpl);
-                  }}
-                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold cursor-pointer whitespace-nowrap"
-                >
-                  {copy.useTemplateBtn}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPreviewTemplate(null)}
-                  className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex-1 overflow-y-auto">
-              <CustomerMenuView
-                menu={{
-                  restaurantNameAr: previewTemplate.nameAr,
-                  restaurantNameEn: previewTemplate.nameEn,
-                  phone: '01012345678',
-                  logo: '',
-                  theme: previewTemplate.theme,
-                  menuLanguageMode: 'both',
-                  allowCustomerColorChoice: false,
-                  showQrCode: false,
-                  categories: previewTemplate.categories,
-                }}
-                lang={lang}
-                onChangeLang={onChangeLang}
-                shortCode={`preview-${previewTemplate.id}`}
-                customSettingsOverride={resolveTemplateSettingsForTemplate(
-                  previewTemplate,
-                  templateSettingsMap
-                )}
-              />
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Independent Per-Template Identity Customizer */}
-      {customizingTemplate && (
-        <TemplateCustomizerModal
-          isOpen={!!customizingTemplate}
-          onClose={() => setCustomizingTemplate(null)}
-          title={
-            isRtl ? customizingTemplate.nameAr : customizingTemplate.nameEn
-          }
-          previewMenu={{
-            restaurantNameAr: customizingTemplate.nameAr,
-            restaurantNameEn: customizingTemplate.nameEn,
-            phone: '01012345678',
-            whatsappPhone: '01012345678',
-            logo: '',
-            theme: customizingTemplate.theme,
-            menuLanguageMode: 'both',
-            allowCustomerColorChoice: false,
-            showQrCode: false,
-            categories: customizingTemplate.categories,
-          }}
-          initialSettings={resolveTemplateSettingsForTemplate(
-            customizingTemplate,
-            templateSettingsMap
-          )}
-          lang={lang}
-          onChangeLang={onChangeLang}
-          onSave={async (nextSettings) => {
-            await onSaveTemplateSettings(customizingTemplate.id, nextSettings);
-          }}
-        />
       )}
     </div>
   );

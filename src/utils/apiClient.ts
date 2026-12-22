@@ -34,13 +34,9 @@ export function getAdminAuthHeaders(
 
 export interface BackendHealthStatus {
   ok: boolean;
-  dbMode: 'turso' | 'postgres' | 'file' | 'offline';
-  tursoConfigured?: boolean;
-  cloudinary: {
-    cloudName: string;
-    uploadPreset: string;
-    deleteConfigured: boolean;
-  };
+  dbMode: 'd1' | 'file' | 'offline';
+  d1Configured?: boolean;
+  r2Configured?: boolean;
   error?: string;
 }
 
@@ -70,11 +66,7 @@ export async function apiGetHealth(): Promise<BackendHealthStatus> {
     return {
       ok: false,
       dbMode: 'offline',
-      cloudinary: {
-        cloudName: 'unl6znge',
-        uploadPreset: 'my_site_upload',
-        deleteConfigured: false,
-      },
+      r2Configured: false,
     };
   }
 }
@@ -164,6 +156,7 @@ export async function apiLogoutAdmin(): Promise<void> {
 
 export async function apiUpdateAdminPassword(password: string): Promise<{
   ok: boolean;
+  loggedOut?: boolean;
   error?: string;
 }> {
   const res = await fetch('/api/admin/password', {
@@ -175,7 +168,39 @@ export async function apiUpdateAdminPassword(password: string): Promise<{
     }),
     body: JSON.stringify({ password }),
   });
-  return (await res.json()) as { ok: boolean; error?: string };
+  return (await res.json()) as { ok: boolean; loggedOut?: boolean; error?: string };
+}
+
+export async function apiUpdateAdminAccount(params: {
+  newEmail?: string;
+  currentPassword: string;
+  newPassword?: string;
+  confirmPassword?: string;
+}): Promise<{
+  ok: boolean;
+  email?: string;
+  loggedOut?: boolean;
+  error?: string;
+}> {
+  const res = await fetch('/api/admin/account', {
+    method: 'POST',
+    credentials: 'include',
+    headers: getAdminAuthHeaders({
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+    }),
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok: boolean;
+    email?: string;
+    loggedOut?: boolean;
+    error?: string;
+  };
+  if (data.ok) {
+    setAdminSessionToken(null);
+  }
+  return data;
 }
 
 export async function apiGetBackupStatus(): Promise<BackupReminderStatus | null> {
@@ -499,37 +524,6 @@ export async function apiFetchMenuAnalytics(
     return (data.summary || null) as MenuAnalyticsSummary | null;
   } catch {
     return null;
-  }
-}
-
-export async function apiTranslateMenuText(params: {
-  text: string;
-  sourceLang: 'ar' | 'en';
-  targetLang: 'ar' | 'en';
-  fieldType: 'name' | 'description';
-}): Promise<{ ok: boolean; translatedText?: string; error?: string }> {
-  try {
-    const res = await fetch('/api/ai/translate', {
-      method: 'POST',
-      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(params),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.ok) {
-      return {
-        ok: false,
-        error: data?.error || 'Translation request failed',
-      };
-    }
-    return {
-      ok: true,
-      translatedText: String(data.translatedText || ''),
-    };
-  } catch (err: any) {
-    return {
-      ok: false,
-      error: err?.message || 'Network error calling translation API',
-    };
   }
 }
 

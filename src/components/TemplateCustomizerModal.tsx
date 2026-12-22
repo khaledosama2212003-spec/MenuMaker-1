@@ -36,10 +36,10 @@ import {
 } from '../utils/themeLibrary';
 import { SELECTIVE_COLOR_PARTS } from '../utils/colorUtils';
 import {
-  deleteImageFromCloudinaryAndDb,
-  optimizeCloudinaryUrl,
-  uploadToCloudinary,
-} from '../utils/cloudinary';
+  deleteMediaAndDb,
+  normalizeMediaUrl,
+  uploadMediaToR2,
+} from '../utils/r2Media';
 import { CustomerMenuView } from './CustomerMenuView';
 import { SelectivePartColorsEditor } from './SelectivePartColorsEditor';
 
@@ -62,7 +62,6 @@ const SECTION_LABELS: Record<TemplateSectionId, { ar: string; en: string }> = {
   offers: { ar: 'العروض والخصومات', en: 'Offers & Deals' },
   categories: { ar: 'الأقسام والأصناف', en: 'Categories & Menu' },
   branches: { ar: 'الفروع وخرائط جوجل', en: 'Branches & Google Maps' },
-  reviews: { ar: 'تقييمات جوجل', en: 'Google Reviews' },
   footer: { ar: 'الفوتر وأزرار التواصل', en: 'Footer & Contact Links' },
 };
 
@@ -90,15 +89,19 @@ export function TemplateCustomizerModal({
 
   if (!isOpen) return null;
 
+  const visibleLayoutOrder = (
+    settings.layout_order.length ? settings.layout_order : DEFAULT_LAYOUT_ORDER
+  ).filter((secId): secId is TemplateSectionId => secId in SECTION_LABELS);
+
   const moveSection = (fromIndex: number, toIndex: number) => {
     if (
       toIndex < 0 ||
-      toIndex >= settings.layout_order.length ||
+      toIndex >= visibleLayoutOrder.length ||
       fromIndex === toIndex
     ) {
       return;
     }
-    const nextOrder = [...settings.layout_order];
+    const nextOrder = [...visibleLayoutOrder];
     const [moved] = nextOrder.splice(fromIndex, 1);
     nextOrder.splice(toIndex, 0, moved);
     setSettings((prev) => ({ ...prev, layout_order: nextOrder }));
@@ -112,7 +115,7 @@ export function TemplateCustomizerModal({
     if (!file) return;
     setUploadingField(target);
     try {
-      const res = await uploadToCloudinary(file, 'uploads');
+      const res = await uploadMediaToR2(file, 'uploads');
       setSettings((prev) => ({
         ...prev,
         backgrounds: {
@@ -143,7 +146,7 @@ export function TemplateCustomizerModal({
         ? settings.backgrounds.brandBackgroundPublicId
         : settings.backgrounds.menuBackgroundPublicId;
     if (pubId) {
-      await deleteImageFromCloudinaryAndDb(pubId);
+      await deleteMediaAndDb(pubId);
     }
     setSettings((prev) => ({
       ...prev,
@@ -684,10 +687,7 @@ export function TemplateCustomizerModal({
                     {copy.dragSectionsHint}
                   </p>
                   <div className="space-y-2">
-                    {(settings.layout_order.length
-                      ? settings.layout_order
-                      : DEFAULT_LAYOUT_ORDER
-                    ).map((secId, index) => (
+                    {visibleLayoutOrder.map((secId, index) => (
                       <div
                         key={secId}
                         draggable
@@ -724,7 +724,7 @@ export function TemplateCustomizerModal({
                           </button>
                           <button
                             type="button"
-                            disabled={index === settings.layout_order.length - 1}
+                            disabled={index === visibleLayoutOrder.length - 1}
                             onClick={() => moveSection(index, index + 1)}
                             className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
                           >
@@ -747,7 +747,7 @@ export function TemplateCustomizerModal({
                     {settings.backgrounds.brandBackgroundImage && (
                       <div className="relative rounded-xl overflow-hidden border border-slate-200 h-28">
                         <img
-                          src={optimizeCloudinaryUrl(
+                          src={normalizeMediaUrl(
                             settings.backgrounds.brandBackgroundImage,
                             800
                           )}
@@ -772,7 +772,7 @@ export function TemplateCustomizerModal({
                       )}
                       <span>
                         {uploadingField === 'brand'
-                          ? copy.uploadingCloudinary
+                          ? copy.uploadingMedia
                           : copy.uploadBrandBgBtn}
                       </span>
                       <input
@@ -850,7 +850,7 @@ export function TemplateCustomizerModal({
                         {settings.backgrounds.menuBackgroundImage && (
                           <div className="relative rounded-xl overflow-hidden border border-slate-200 h-28">
                             <img
-                              src={optimizeCloudinaryUrl(
+                              src={normalizeMediaUrl(
                                 settings.backgrounds.menuBackgroundImage,
                                 800
                               )}

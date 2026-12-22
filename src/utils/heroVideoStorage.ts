@@ -1,12 +1,8 @@
-// Independent per-restaurant hero video storage in IndexedDB + Cloudinary upload fallback
+// Independent per-restaurant hero video storage in IndexedDB + Cloudflare R2 upload
+import { uploadMediaToR2 } from './r2Media';
 
 const DB_NAME = 'menu_maker_hero_videos_v1';
 const STORE_NAME = 'hero_videos';
-
-const CLOUD_NAME =
-  (import.meta as any).env?.VITE_CLOUDINARY_CLOUD_NAME || 'unl6znge';
-const UPLOAD_PRESET =
-  (import.meta as any).env?.VITE_CLOUDINARY_UPLOAD_PRESET || 'my_site_upload';
 
 export const DEFAULT_HERO_FOOD_IMAGE =
   '/src/assets/images/menuhub_hero_dining_1796323799742.jpg';
@@ -91,25 +87,16 @@ export async function deleteHeroVideoBlob(
   }
 }
 
-export async function uploadHeroVideoToCloudinary(
+export async function uploadHeroVideoToR2(
   file: Blob,
   filename = `hero-video-${Date.now()}.mp4`
 ): Promise<{ secure_url: string; public_id: string } | null> {
   try {
-    const endpoint = `https://api.cloudinary.com/v1_1/${CLOUD_NAME}/video/upload`;
-    const formData = new FormData();
-    formData.append('file', file, filename);
-    formData.append('upload_preset', UPLOAD_PRESET);
-    formData.append('folder', 'uploads');
-
-    const res = await fetch(endpoint, { method: 'POST', body: formData });
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      secure_url?: string;
-      public_id?: string;
+    const uploaded = await uploadMediaToR2(file, 'uploads', filename);
+    return {
+      secure_url: uploaded.secure_url,
+      public_id: uploaded.public_id,
     };
-    if (!data.secure_url || !data.public_id) return null;
-    return { secure_url: data.secure_url, public_id: data.public_id };
   } catch {
     return null;
   }

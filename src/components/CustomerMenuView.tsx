@@ -43,7 +43,7 @@ import {
 } from '../types/menu';
 import { CUSTOMER_THEME_IDS, MENU_THEMES } from '../utils/themes';
 import { resolveMenuAppearance } from '../utils/themeLibrary';
-import { optimizeCloudinaryUrl } from '../utils/cloudinary';
+import { normalizeMediaUrl } from '../utils/r2Media';
 import {
   buildGoogleMapsDirectionsHref,
   buildGoogleMapsHref,
@@ -73,7 +73,6 @@ import {
   apiTrackItemClick,
   apiTrackMenuView,
 } from '../utils/apiClient';
-import { normalizeGoogleReviewSlots } from './GoogleReviewsManager';
 
 interface CartEntry {
   cartKey: string;
@@ -121,8 +120,6 @@ const CUSTOMER_LABELS = {
     ourBranchesTitle: 'فروعنا',
     selectBranchPrompt: 'اختر الفرع لعرض الموقع على الخريطة:',
     getDirections: 'الاتجاهات (خرائط جوجل)',
-    rateOnGoogle: 'قيّمنا على جوجل',
-    reviewsTitle: 'تقييمات عملائنا على جوجل',
     branchCall: 'اتصال',
     branchWhatsapp: 'واتساب',
     copyAddress: 'نسخ العنوان',
@@ -158,8 +155,6 @@ const CUSTOMER_LABELS = {
     ourBranchesTitle: 'Our Branches',
     selectBranchPrompt: 'Select branch to view on map:',
     getDirections: 'Get Directions',
-    rateOnGoogle: 'Rate us on Google',
-    reviewsTitle: 'Google Reviews',
     branchCall: 'Call',
     branchWhatsapp: 'WhatsApp',
     copyAddress: 'Copy Address',
@@ -185,33 +180,6 @@ function TikTokIcon({ className }: { className?: string }) {
   );
 }
 
-function GoogleGIcon({ className }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      className={className || 'w-4 h-4'}
-      aria-hidden="true"
-    >
-      <path
-        fill="#4285F4"
-        d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-      />
-      <path
-        fill="#34A853"
-        d="M12 24c3.3 0 6.08-1.09 8.105-2.96l-3.88-3.05c-1.1.74-2.51 1.18-4.225 1.18-3.25 0-6.01-2.19-6.995-5.14H1.01v3.14C3.05 21.21 7.24 24 12 24Z"
-      />
-      <path
-        fill="#FBBC05"
-        d="M5.005 14.03A7.2 7.2 0 0 1 4.62 12c0-.71.13-1.4.385-2.03V6.83H1.01A11.98 11.98 0 0 0 0 12c0 1.94.465 3.77 1.01 5.17l3.995-3.14Z"
-      />
-      <path
-        fill="#EA4335"
-        d="M12 4.75c1.8 0 3.41.62 4.68 1.83l3.51-3.51C18.075 1.19 15.3 0 12 0 7.24 0 3.05 2.79 1.01 6.83l3.995 3.14C5.99 6.94 8.75 4.75 12 4.75Z"
-      />
-    </svg>
-  );
-}
-
 export function CustomerMenuView(props: CustomerMenuViewProps) {
   const { menu, lang } = props;
   const status = resolveMenuStatus(menu);
@@ -223,7 +191,7 @@ export function CustomerMenuView(props: CustomerMenuViewProps) {
     ? menu.restaurantNameAr || menu.restaurantNameEn
     : menu.restaurantNameEn || menu.restaurantNameAr;
 
-  const optimizedLogo = optimizeCloudinaryUrl(menu.logo, 320);
+  const optimizedLogo = normalizeMediaUrl(menu.logo, 320);
 
   if (status === 'paused') {
     const sl = menu.socialLinks || {};
@@ -759,14 +727,6 @@ function ActiveCustomerMenuView({
     Math.max(0, branches.length - 1)
   );
   const activeBranch = branches[safeBranchIdx];
-  const activeGoogleReviewSlots = normalizeGoogleReviewSlots(
-    menu.googleReviewSlots
-  ).filter(
-    (slot) =>
-      slot.enabled &&
-      slot.customerName.trim().length > 0 &&
-      slot.reviewText.trim().length > 0
-  );
 
   const extraCallNumbers = [menu.phone2, menu.phone3, menu.phone4]
     .map((p) => (p || '').trim())
@@ -826,9 +786,9 @@ function ActiveCustomerMenuView({
 
   const rawHeroImg =
     theme.heroBackgroundImage || menu.brandBgImage || DEFAULT_HERO_FOOD_IMAGE;
-  const optimizedHeroBg = optimizeCloudinaryUrl(rawHeroImg, 1400) || DEFAULT_HERO_FOOD_IMAGE;
+  const optimizedHeroBg = normalizeMediaUrl(rawHeroImg, 1400) || DEFAULT_HERO_FOOD_IMAGE;
   const optimizedCoverFallback =
-    optimizeCloudinaryUrl(
+    normalizeMediaUrl(
       menu.heroVideoCoverImage || theme.heroBackgroundImage || menu.brandBgImage,
       1400
     ) || DEFAULT_HERO_FOOD_IMAGE;
@@ -839,8 +799,8 @@ function ActiveCustomerMenuView({
     ? menu.subtitleAr?.trim() || menu.subtitleEn?.trim() || ''
     : menu.subtitleEn?.trim() || menu.subtitleAr?.trim() || '';
 
-  const optimizedMenuBg = optimizeCloudinaryUrl(theme.menuBackgroundImage, 1600);
-  const optimizedLogo = optimizeCloudinaryUrl(menu.logo, 360);
+  const optimizedMenuBg = normalizeMediaUrl(theme.menuBackgroundImage, 1600);
+  const optimizedLogo = normalizeMediaUrl(menu.logo, 360);
 
   const handleInstallHeroClick = async () => {
     if (pwaInstalled) return;
@@ -1130,7 +1090,7 @@ function ActiveCustomerMenuView({
                 const name = isRtl
                   ? item.nameAr || item.nameEn
                   : item.nameEn || item.nameAr;
-                const imgUrl = optimizeCloudinaryUrl(item.image, 560);
+                const imgUrl = normalizeMediaUrl(item.image, 560);
                 return (
                   <div
                     key={`bs-${item.id}`}
@@ -1220,7 +1180,7 @@ function ActiveCustomerMenuView({
                   ? item.nameAr || item.nameEn
                   : item.nameEn || item.nameAr;
                 const desc = ((isRtl ? item.descAr : item.descEn) || '').trim();
-                const imgUrl = optimizeCloudinaryUrl(item.image, 600);
+                const imgUrl = normalizeMediaUrl(item.image, 600);
                 return (
                   <div
                     key={`offer-${item.id}`}
@@ -1428,7 +1388,7 @@ function ActiveCustomerMenuView({
                           : item.nameEn || item.nameAr;
                         const desc = ((isRtl ? item.descAr : item.descEn) || '').trim();
                         const soldOut = item.isAvailable === false;
-                        const itemImgUrl = optimizeCloudinaryUrl(item.image, 760);
+                        const itemImgUrl = normalizeMediaUrl(item.image, 760);
 
                         return (
                           <article
@@ -1656,7 +1616,7 @@ function ActiveCustomerMenuView({
                         style={cardContainerStyle}
                       >
                         <img
-                          src={optimizeCloudinaryUrl(photo.image, 640)}
+                          src={normalizeMediaUrl(photo.image, 640)}
                           alt={photo.caption || restaurantName}
                           loading="lazy"
                           referrerPolicy="no-referrer"
@@ -1746,7 +1706,6 @@ function ActiveCustomerMenuView({
                 activeBranch.googleMapsUrl,
                 bAddr || bName
               );
-              const reviewHref = normalizeExternalUrl(activeBranch.googleReviewsUrl);
 
               return (
                 <div className="border overflow-hidden" style={cardContainerStyle}>
@@ -1845,22 +1804,6 @@ function ActiveCustomerMenuView({
                           <span>{labels.branchWhatsapp}</span>
                         </a>
                       )}
-
-                      {reviewHref && (
-                        <a
-                          href={reviewHref}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border text-xs font-extrabold whitespace-nowrap"
-                          style={{
-                            borderColor: theme.accentBg,
-                            color: theme.accentBg,
-                          }}
-                        >
-                          <Star className="w-3.5 h-3.5 fill-current shrink-0" />
-                          <span>{labels.rateOnGoogle}</span>
-                        </a>
-                      )}
                     </div>
                   </div>
                 </div>
@@ -1882,7 +1825,6 @@ function ActiveCustomerMenuView({
                     branch.googleMapsUrl,
                     bAddr || bName
                   );
-                  const revUrl = normalizeExternalUrl(branch.googleReviewsUrl);
 
                   return (
                     <div
@@ -1924,96 +1866,12 @@ function ActiveCustomerMenuView({
                           <Navigation className="w-3 h-3" />
                           <span>{labels.getDirections}</span>
                         </a>
-                        {revUrl && (
-                          <a
-                            href={revUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-[11px] font-bold hover:underline inline-flex items-center gap-1 text-amber-500"
-                          >
-                            <Star className="w-3 h-3 fill-current" />
-                            <span>{labels.rateOnGoogle}</span>
-                          </a>
-                        )}
                       </div>
                     </div>
                   );
                 })}
               </div>
             )}
-          </section>
-        );
-
-      case 'reviews':
-        if (
-          menu.googleReviewsEnabled === false ||
-          activeGoogleReviewSlots.length === 0
-        ) {
-          return null;
-        }
-        return (
-          <section
-            key="reviews"
-            className="w-full max-w-4xl mx-auto px-4 sm:px-6 space-y-4"
-          >
-            <div
-              className="pb-2.5 border-b flex items-end justify-between gap-3 flex-wrap"
-              style={{ borderColor: theme.borderColor }}
-            >
-              <div>
-                <h2
-                  className="text-xl sm:text-2xl font-extrabold"
-                  style={{ fontFamily: headingFont, color: categoryTitleColor }}
-                >
-                  آراء عملائنا ❤️
-                </h2>
-                <p
-                  className="mt-0.5 text-xs sm:text-sm font-semibold"
-                  style={{ color: theme.textSecondary }}
-                >
-                  من تقييمات جوجل مابس
-                </p>
-              </div>
-            </div>
-
-            <div className="flex gap-3.5 overflow-x-auto snap-x snap-mandatory pb-2 custom-scrollbar md:grid md:grid-cols-2 md:gap-4 md:overflow-visible md:pb-0">
-              {activeGoogleReviewSlots.map((slot) => (
-                <article
-                  key={`grev-${slot.slot}`}
-                  className="w-[82vw] max-w-[330px] shrink-0 snap-start md:w-auto md:max-w-none rounded-2xl bg-white text-slate-900 border border-slate-200/90 p-4 sm:p-5 shadow-sm flex flex-col justify-between gap-3.5"
-                >
-                  <div className="space-y-2.5">
-                    <div className="flex items-center gap-0.5" dir="ltr">
-                      {[1, 2, 3, 4, 5].map((starIdx) => (
-                        <Star
-                          key={starIdx}
-                          className={`w-4 h-4 ${
-                            starIdx <= slot.rating
-                              ? 'text-amber-400 fill-amber-400'
-                              : 'text-slate-300 fill-slate-200'
-                          }`}
-                        />
-                      ))}
-                    </div>
-
-                    <p className="text-xs sm:text-sm leading-relaxed text-slate-700 whitespace-pre-line">
-                      {slot.reviewText}
-                    </p>
-                  </div>
-
-                  <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
-                    <span className="text-sm font-extrabold text-slate-900 truncate">
-                      {slot.customerName}
-                    </span>
-
-                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-600 shrink-0">
-                      <GoogleGIcon className="w-3.5 h-3.5 shrink-0" />
-                      <span>Google</span>
-                    </span>
-                  </div>
-                </article>
-              ))}
-            </div>
           </section>
         );
 
@@ -2390,16 +2248,7 @@ function ActiveCustomerMenuView({
             : theme.sectionPaddingClass
         }
       >
-        {(theme.layoutOrder.includes('reviews')
-          ? theme.layoutOrder
-          : (() => {
-              const idx = theme.layoutOrder.indexOf('footer');
-              if (idx === -1) return [...theme.layoutOrder, 'reviews' as TemplateSectionId];
-              const copyOrder = [...theme.layoutOrder];
-              copyOrder.splice(idx, 0, 'reviews');
-              return copyOrder;
-            })()
-        ).map((secId) => renderSection(secId))}
+        {theme.layoutOrder.map((secId) => renderSection(secId))}
       </div>
 
       {/* Floating Social & Contact Action Buttons */}
@@ -2509,7 +2358,7 @@ function ActiveCustomerMenuView({
           ? popupItem.nameAr || popupItem.nameEn
           : popupItem.nameEn || popupItem.nameAr;
         const pDesc = ((isRtl ? popupItem.descAr : popupItem.descEn) || '').trim();
-        const pImg = optimizeCloudinaryUrl(popupItem.image, 900);
+        const pImg = normalizeMediaUrl(popupItem.image, 900);
         const pSoldOut = popupItem.isAvailable === false;
         const lineTotal = (Number(popupItem.price) || 0) * popupQty;
 

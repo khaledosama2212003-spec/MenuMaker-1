@@ -1,5 +1,25 @@
 -- Menu Maker Full-Stack Connection Migration
--- Safe idempotent migration for PostgreSQL (Vercel Postgres / Neon / Supabase / Cloud SQL)
+-- Safe idempotent migration for Cloudflare D1 (SQLite) — binding name: DB
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  email TEXT UNIQUE NOT NULL,
+  name TEXT NOT NULL DEFAULT 'Admin',
+  role TEXT NOT NULL DEFAULT 'owner',
+  password_hash TEXT NOT NULL DEFAULT '',
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS admins (
+  id TEXT PRIMARY KEY,
+  email TEXT UNIQUE NOT NULL,
+  name TEXT NOT NULL DEFAULT 'Admin',
+  role TEXT NOT NULL DEFAULT 'owner',
+  password_hash TEXT NOT NULL DEFAULT '',
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
 
 CREATE TABLE IF NOT EXISTS menus (
   id TEXT PRIMARY KEY,
@@ -17,17 +37,17 @@ CREATE TABLE IF NOT EXISTS menus (
   address_en TEXT DEFAULT '',
   welcome_ar TEXT DEFAULT '',
   welcome_en TEXT DEFAULT '',
-  show_welcome_phrase BOOLEAN DEFAULT TRUE,
+  show_welcome_phrase INTEGER DEFAULT 1,
   open_time TEXT DEFAULT '',
   close_time TEXT DEFAULT '',
-  has_delivery BOOLEAN DEFAULT FALSE,
-  has_takeaway BOOLEAN DEFAULT FALSE,
-  has_dine_in BOOLEAN DEFAULT FALSE,
-  min_order NUMERIC DEFAULT 0,
-  delivery_fee NUMERIC DEFAULT 0,
+  has_delivery INTEGER DEFAULT 0,
+  has_takeaway INTEGER DEFAULT 0,
+  has_dine_in INTEGER DEFAULT 0,
+  min_order REAL DEFAULT 0,
+  delivery_fee REAL DEFAULT 0,
   logo_url TEXT DEFAULT '',
   logo_public_id TEXT DEFAULT '',
-  keep_original_logo BOOLEAN DEFAULT TRUE,
+  keep_original_logo INTEGER DEFAULT 1,
   brand_bg_image_url TEXT DEFAULT '',
   brand_bg_image_public_id TEXT DEFAULT '',
   menu_bg_mode TEXT DEFAULT 'solid',
@@ -36,65 +56,50 @@ CREATE TABLE IF NOT EXISTS menus (
   menu_bg_color TEXT DEFAULT '',
   theme TEXT DEFAULT 'black-gold',
   template_id TEXT DEFAULT '',
-  template_settings JSONB,
-  allow_customer_color_choice BOOLEAN DEFAULT FALSE,
-  show_qr_code BOOLEAN DEFAULT FALSE,
+  template_settings TEXT,
+  allow_customer_color_choice INTEGER DEFAULT 0,
+  show_qr_code INTEGER DEFAULT 0,
   custom_domain TEXT DEFAULT '',
-  is_active BOOLEAN DEFAULT TRUE,
-  deleted_at BIGINT,
-  menu_data_json JSONB,
-  created_at TIMESTAMPTZ DEFAULT NOW(),
-  updated_at TIMESTAMPTZ DEFAULT NOW()
+  is_active INTEGER DEFAULT 1,
+  menu_status TEXT DEFAULT 'active',
+  deleted_at INTEGER,
+  menu_data_json TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
-
-ALTER TABLE menus ADD COLUMN IF NOT EXISTS brand_bg_image_url TEXT DEFAULT '';
-ALTER TABLE menus ADD COLUMN IF NOT EXISTS brand_bg_image_public_id TEXT DEFAULT '';
-ALTER TABLE menus ADD COLUMN IF NOT EXISTS menu_bg_mode TEXT DEFAULT 'solid';
-ALTER TABLE menus ADD COLUMN IF NOT EXISTS menu_bg_image_url TEXT DEFAULT '';
-ALTER TABLE menus ADD COLUMN IF NOT EXISTS menu_bg_image_public_id TEXT DEFAULT '';
-ALTER TABLE menus ADD COLUMN IF NOT EXISTS menu_bg_color TEXT DEFAULT '';
-ALTER TABLE menus ADD COLUMN IF NOT EXISTS logo_public_id TEXT DEFAULT '';
-ALTER TABLE menus ADD COLUMN IF NOT EXISTS template_id TEXT DEFAULT '';
-ALTER TABLE menus ADD COLUMN IF NOT EXISTS template_settings JSONB;
-ALTER TABLE menus ADD COLUMN IF NOT EXISTS deleted_at BIGINT;
-ALTER TABLE menus ADD COLUMN IF NOT EXISTS menu_data_json JSONB;
 
 CREATE TABLE IF NOT EXISTS categories (
   id TEXT PRIMARY KEY,
-  menu_id TEXT NOT NULL REFERENCES menus(id) ON DELETE CASCADE,
+  menu_id TEXT NOT NULL,
   name_ar TEXT NOT NULL DEFAULT '',
   name_en TEXT NOT NULL DEFAULT '',
   sort_order INTEGER DEFAULT 0,
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS products (
   id TEXT PRIMARY KEY,
-  menu_id TEXT NOT NULL REFERENCES menus(id) ON DELETE CASCADE,
-  category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+  menu_id TEXT NOT NULL,
+  category_id TEXT NOT NULL,
   name_ar TEXT NOT NULL DEFAULT '',
   name_en TEXT NOT NULL DEFAULT '',
   desc_ar TEXT DEFAULT '',
   desc_en TEXT DEFAULT '',
-  price NUMERIC NOT NULL DEFAULT 0,
-  old_price NUMERIC,
+  price REAL NOT NULL DEFAULT 0,
+  old_price REAL,
   image_url TEXT DEFAULT '',
   image_public_id TEXT DEFAULT '',
-  is_best_seller BOOLEAN DEFAULT FALSE,
-  is_offer BOOLEAN DEFAULT FALSE,
-  is_available BOOLEAN DEFAULT TRUE,
-  is_enhanced BOOLEAN DEFAULT FALSE,
+  is_best_seller INTEGER DEFAULT 0,
+  is_offer INTEGER DEFAULT 0,
+  is_available INTEGER DEFAULT 1,
+  is_enhanced INTEGER DEFAULT 0,
   sort_order INTEGER DEFAULT 0,
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
-
-ALTER TABLE products ADD COLUMN IF NOT EXISTS old_price NUMERIC;
-ALTER TABLE products ADD COLUMN IF NOT EXISTS image_public_id TEXT DEFAULT '';
-ALTER TABLE products ADD COLUMN IF NOT EXISTS is_offer BOOLEAN DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS images (
   id TEXT PRIMARY KEY,
-  menu_id TEXT NOT NULL REFERENCES menus(id) ON DELETE CASCADE,
+  menu_id TEXT NOT NULL,
   entity_type TEXT NOT NULL DEFAULT 'product',
   entity_id TEXT DEFAULT '',
   folder TEXT NOT NULL DEFAULT 'products',
@@ -102,7 +107,7 @@ CREATE TABLE IF NOT EXISTS images (
   public_id TEXT NOT NULL,
   caption TEXT DEFAULT '',
   slot INTEGER,
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_images_public_id ON images(public_id);
@@ -110,7 +115,7 @@ CREATE INDEX IF NOT EXISTS idx_images_menu_id ON images(menu_id);
 
 CREATE TABLE IF NOT EXISTS branches (
   id TEXT PRIMARY KEY,
-  menu_id TEXT NOT NULL REFERENCES menus(id) ON DELETE CASCADE,
+  menu_id TEXT NOT NULL,
   name_ar TEXT DEFAULT '',
   name_en TEXT DEFAULT '',
   address_ar TEXT DEFAULT '',
@@ -124,32 +129,28 @@ CREATE TABLE IF NOT EXISTS branches (
   sort_order INTEGER DEFAULT 0
 );
 
-ALTER TABLE branches ADD COLUMN IF NOT EXISTS google_maps_url TEXT DEFAULT '';
-ALTER TABLE branches ADD COLUMN IF NOT EXISTS google_maps_embed_url TEXT DEFAULT '';
-ALTER TABLE branches ADD COLUMN IF NOT EXISTS google_reviews_url TEXT DEFAULT '';
-
 CREATE TABLE IF NOT EXISTS social_links (
-  menu_id TEXT PRIMARY KEY REFERENCES menus(id) ON DELETE CASCADE,
+  menu_id TEXT PRIMARY KEY,
   phone TEXT DEFAULT '',
-  show_phone BOOLEAN DEFAULT TRUE,
+  show_phone INTEGER DEFAULT 1,
   whatsapp_number TEXT DEFAULT '',
   whatsapp_link TEXT DEFAULT '',
-  show_whatsapp BOOLEAN DEFAULT TRUE,
+  show_whatsapp INTEGER DEFAULT 1,
   instagram_link TEXT DEFAULT '',
-  show_instagram BOOLEAN DEFAULT TRUE,
+  show_instagram INTEGER DEFAULT 1,
   tiktok_link TEXT DEFAULT '',
-  show_tiktok BOOLEAN DEFAULT TRUE,
+  show_tiktok INTEGER DEFAULT 1,
   facebook_link TEXT DEFAULT '',
-  show_facebook BOOLEAN DEFAULT TRUE,
-  updated_at TIMESTAMPTZ DEFAULT NOW()
+  show_facebook INTEGER DEFAULT 1,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS template_settings (
   template_id TEXT PRIMARY KEY,
-  colors JSONB NOT NULL DEFAULT '{}'::jsonb,
-  fonts JSONB NOT NULL DEFAULT '{}'::jsonb,
-  design JSONB NOT NULL DEFAULT '{}'::jsonb,
-  layout_order JSONB NOT NULL DEFAULT '[]'::jsonb,
-  backgrounds JSONB NOT NULL DEFAULT '{}'::jsonb,
-  updated_at TIMESTAMPTZ DEFAULT NOW()
+  colors TEXT NOT NULL DEFAULT '{}',
+  fonts TEXT NOT NULL DEFAULT '{}',
+  design TEXT NOT NULL DEFAULT '{}',
+  layout_order TEXT NOT NULL DEFAULT '[]',
+  backgrounds TEXT NOT NULL DEFAULT '{}',
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
 );

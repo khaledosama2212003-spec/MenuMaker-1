@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import {
+  dbCountUsers,
   dbGetAdminCredential,
   dbGetOwnerAdmin,
   dbSetAdminCredential,
@@ -26,6 +27,22 @@ async function getSigningSecret(): Promise<string> {
   } catch {
     return EPHEMERAL_FALLBACK_SECRET;
   }
+}
+
+async function getSessionVersion(): Promise<number> {
+  try {
+    const raw = await dbGetAdminCredential('session_version');
+    const parsed = Number(raw || '1');
+    return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 1;
+  } catch {
+    return 1;
+  }
+}
+
+async function bumpSessionVersion(): Promise<number> {
+  const next = (await getSessionVersion()) + 1;
+  await dbSetAdminCredential('session_version', String(next));
+  return next;
 }
 
 export function getEnvAdminPassword(): string {
@@ -55,47 +72,52 @@ export function verifyPasswordHash(password: string, stored: string): boolean {
   return crypto.timingSafeEqual(derived, expected);
 }
 
-function timingSafeCompareText(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-async function ensureEnvOwnerSynced(): Promise<{
+/**
+ * Seeds the primary owner ONLY when the database users table is completely empty.
+ * Once a user record exists in D1, login always reads strictly from D1 and ignores
+ * ADMIN_EMAIL / ADMIN_PASSWORD environment variables.
+ */
+async function ensureInitialOwnerSeeded(): Promise<{
   email: string;
   name: string;
   passwordHash: string;
 } | null> {
-  const envEmail = getEnvAdminEmail();
-  const envPw = getEnvAdminPassword();
+  const userCount = await dbCountUsers().catch(() => 0);
   const dbOwner = await dbGetOwnerAdmin().catch(() => null);
 
-  if (envEmail) {
-    const needsSync =
-      !dbOwner ||
-      dbOwner.email.toLowerCase() !== envEmail ||
-      dbOwner.role !== 'owner' ||
-      (envPw && (!dbOwner.passwordHash || !verifyPasswordHash(envPw, dbOwner.passwordHash)));
+  if (userCount > 0 && dbOwner) {
+    return {
+      email: dbOwner.email.toLowerCase(),
+      name: dbOwner.name || 'Admin',
+      passwordHash: dbOwner.passwordHash || '',
+    };
+  }
 
-    if (needsSync) {
+  if (userCount === 0 && !dbOwner) {
+    const envEmail = getEnvAdminEmail();
+    const envPw = getEnvAdminPassword();
+    if (envEmail && envPw) {
+      const passwordHash = hashPassword(envPw);
       await dbUpsertOwnerAdmin({
         email: envEmail,
-        name: 'Khaled',
-        passwordHash: envPw ? hashPassword(envPw) : dbOwner?.passwordHash || '',
+        name: 'Admin',
+        passwordHash,
       }).catch(() => undefined);
+      await dbSetAdminCredential('admin_password_hash', passwordHash).catch(
+        () => undefined
+      );
+      return {
+        email: envEmail,
+        name: 'Admin',
+        passwordHash,
+      };
     }
-    return {
-      email: envEmail,
-      name: 'Khaled',
-      passwordHash: dbOwner?.passwordHash || '',
-    };
   }
 
   if (dbOwner) {
     return {
       email: dbOwner.email.toLowerCase(),
-      name: dbOwner.name || 'Khaled',
+      name: dbOwner.name || 'Admin',
       passwordHash: dbOwner.passwordHash || '',
     };
   }
@@ -111,12 +133,14 @@ export async function createAdminSessionToken(owner?: {
   expiresAt: number;
 }> {
   const secret = await getSigningSecret();
+  const sv = await getSessionVersion();
   const expiresAt = Date.now() + TOKEN_TTL_MS;
   const payload = Buffer.from(
     JSON.stringify({
       role: 'owner',
-      name: owner?.name || 'Khaled',
-      email: owner?.email || '',
+      name: owner?.name || 'Admin',
+      email: (owner?.email || '').toLowerCase(),
+      sv,
       exp: expiresAt,
       nonce: crypto.randomBytes(8).toString('hex'),
     }),
@@ -150,17 +174,30 @@ export async function verifyAdminSessionToken(token: string): Promise<{
     }
     const decoded = JSON.parse(
       Buffer.from(payload, 'base64url').toString('utf8')
-    ) as { role?: string; exp?: number; email?: string; name?: string };
+    ) as { role?: string; exp?: number; email?: string; name?: string; sv?: number };
     if (decoded.role !== 'admin' && decoded.role !== 'owner') {
       return { valid: false };
     }
     if (!decoded.exp || decoded.exp < Date.now()) {
       return { valid: false };
     }
+    const currentVersion = await getSessionVersion();
+    const tokenVersion = Number(decoded.sv || 1);
+    if (tokenVersion !== currentVersion) {
+      return { valid: false };
+    }
+    const dbOwner = await dbGetOwnerAdmin().catch(() => null);
+    if (
+      dbOwner?.email &&
+      decoded.email &&
+      dbOwner.email.toLowerCase() !== decoded.email.toLowerCase()
+    ) {
+      return { valid: false };
+    }
     return {
       valid: true,
-      email: decoded.email || '',
-      name: decoded.name || 'Khaled',
+      email: dbOwner?.email || decoded.email || '',
+      name: dbOwner?.name || decoded.name || 'Admin',
     };
   } catch {
     return { valid: false };
@@ -228,14 +265,12 @@ export async function getAdminAuthStatus(
   sessionToken?: string;
   owner: { name: string; email: string; role: 'owner' };
 }> {
-  const envPw = getEnvAdminPassword();
-  const envEmail = getEnvAdminEmail();
-  const ownerRow = await ensureEnvOwnerSynced();
+  const ownerRow = await ensureInitialOwnerSeeded();
   const legacyHash = await dbGetAdminCredential('admin_password_hash').catch(
     () => null
   );
 
-  const configured = Boolean(envPw || ownerRow?.passwordHash || legacyHash);
+  const configured = Boolean(ownerRow?.passwordHash || legacyHash);
   const candidateToken = bearerToken || cookieToken || '';
   const verified = candidateToken
     ? await verifyAdminSessionToken(candidateToken)
@@ -243,14 +278,14 @@ export async function getAdminAuthStatus(
 
   return {
     configured,
-    envPasswordSet: Boolean(envPw),
-    envEmailSet: Boolean(envEmail),
-    ownerEmailConfigured: Boolean(envEmail || ownerRow?.email),
+    envPasswordSet: false,
+    envEmailSet: false,
+    ownerEmailConfigured: Boolean(ownerRow?.email),
     authenticated: verified.valid,
     sessionToken: verified.valid ? candidateToken : undefined,
     owner: {
-      name: ownerRow?.name || 'Khaled',
-      email: ownerRow?.email || envEmail || '',
+      name: ownerRow?.name || 'Admin',
+      email: ownerRow?.email || '',
       role: 'owner',
     },
   };
@@ -277,36 +312,24 @@ export async function authenticateAdminLogin(params: {
     };
   }
 
-  const ownerRow = await ensureEnvOwnerSynced();
-  const envEmail = getEnvAdminEmail();
-  const expectedOwnerEmail = envEmail || ownerRow?.email || '';
+  // Always authenticate strictly against the D1 users/admins row once seeded
+  const ownerRow = await ensureInitialOwnerSeeded();
+  const expectedOwnerEmail = (ownerRow?.email || '').trim().toLowerCase();
 
-  if (expectedOwnerEmail) {
-    if (!emailInput || emailInput !== expectedOwnerEmail) {
-      return {
-        ok: false,
-        statusCode: 403,
-        error: 'ليس لديك صلاحية مالك الأداة',
-      };
-    }
+  if (!expectedOwnerEmail) {
+    return {
+      ok: false,
+      statusCode: 401,
+      error: 'لم يتم إعداد حساب الأدمن بعد',
+    };
   }
 
-  const envPw = getEnvAdminPassword();
-  if (envPw) {
-    if (!timingSafeCompareText(trimmedPw, envPw)) {
-      return {
-        ok: false,
-        statusCode: 401,
-        error: 'الإيميل أو الباسورد غلط',
-      };
-    }
-    const ownerProfile = {
-      name: 'Khaled',
-      email: expectedOwnerEmail || emailInput,
-      role: 'owner' as const,
+  if (!emailInput || emailInput !== expectedOwnerEmail) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'ليس لديك صلاحية مالك الأداة',
     };
-    const session = await createAdminSessionToken(ownerProfile);
-    return { ok: true, ...session, owner: ownerProfile };
   }
 
   const storedHash =
@@ -316,7 +339,7 @@ export async function authenticateAdminLogin(params: {
     return {
       ok: false,
       statusCode: 401,
-      error: 'Admin password not initialized yet',
+      error: 'لم يتم إعداد كلمة المرور بعد',
     };
   }
   if (!verifyPasswordHash(trimmedPw, storedHash)) {
@@ -328,8 +351,8 @@ export async function authenticateAdminLogin(params: {
   }
 
   const ownerProfile = {
-    name: ownerRow?.name || 'Khaled',
-    email: expectedOwnerEmail || emailInput,
+    name: ownerRow?.name || 'Admin',
+    email: expectedOwnerEmail,
     role: 'owner' as const,
   };
   const session = await createAdminSessionToken(ownerProfile);
@@ -349,7 +372,7 @@ export async function setupInitialAdminPassword(params: {
 }> {
   const emailInput = (params.email || getEnvAdminEmail() || '').trim().toLowerCase();
   const trimmedPw = (params.password || '').trim();
-  const safeName = (params.name || 'Khaled').trim() || 'Khaled';
+  const safeName = (params.name || 'Admin').trim() || 'Admin';
 
   if (!emailInput || !emailInput.includes('@')) {
     return { ok: false, error: 'أدخل بريد مالك الأداة الإلكتروني بشكل صحيح' };
@@ -358,25 +381,10 @@ export async function setupInitialAdminPassword(params: {
     return { ok: false, error: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل' };
   }
 
-  const envEmail = getEnvAdminEmail();
-  if (envEmail && emailInput !== envEmail) {
-    return { ok: false, error: 'ليس لديك صلاحية مالك الأداة' };
-  }
-
-  const envPw = getEnvAdminPassword();
-  if (envPw) {
-    return {
-      ok: false,
-      error: 'Admin password is already managed by server environment configuration',
-    };
-  }
-
+  const existingCount = await dbCountUsers().catch(() => 0);
   const existingOwner = await dbGetOwnerAdmin().catch(() => null);
-  const existingLegacy = await dbGetAdminCredential('admin_password_hash').catch(
-    () => null
-  );
-  if (existingOwner?.passwordHash || existingLegacy) {
-    return { ok: false, error: 'Admin account has already been claimed' };
+  if (existingCount > 0 || existingOwner?.passwordHash) {
+    return { ok: false, error: 'حساب الأدمن مُعد بالفعل' };
   }
 
   const passwordHash = hashPassword(trimmedPw);
@@ -403,24 +411,88 @@ export async function updateAdminPassword(
   if (trimmed.length < 6) {
     return { ok: false, error: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل' };
   }
-  if (getEnvAdminPassword()) {
-    return {
-      ok: false,
-      error: 'Update ADMIN_PASSWORD in server Environment Variables',
-    };
-  }
   const hashed = hashPassword(trimmed);
   await dbSetAdminCredential('admin_password_hash', hashed);
-  const existingOwner = await dbGetOwnerAdmin().catch(() => null);
+  const existingOwner = await ensureInitialOwnerSeeded();
   const targetEmail = existingOwner?.email || getEnvAdminEmail();
   if (targetEmail) {
     await dbUpsertOwnerAdmin({
       email: targetEmail,
-      name: existingOwner?.name || 'Khaled',
+      name: existingOwner?.name || 'Admin',
       passwordHash: hashed,
     });
   }
+  await bumpSessionVersion();
   return { ok: true };
+}
+
+export async function updateAdminAccount(params: {
+  newEmail?: string;
+  currentPassword: string;
+  newPassword?: string;
+  confirmPassword?: string;
+}): Promise<{
+  ok: boolean;
+  email?: string;
+  loggedOut?: boolean;
+  error?: string;
+}> {
+  const currentPassword = String(params.currentPassword || '').trim();
+  const newEmailRaw = String(params.newEmail || '').trim().toLowerCase();
+  const newPassword = String(params.newPassword || '').trim();
+  const confirmPassword = String(params.confirmPassword || '').trim();
+
+  if (!currentPassword) {
+    return { ok: false, error: 'لازم تكتب الباسورد الحالي للتأكيد' };
+  }
+
+  const existingOwner = await ensureInitialOwnerSeeded();
+  if (!existingOwner?.email) {
+    return { ok: false, error: 'تعذر العثور على حساب الأدمن الحالي' };
+  }
+
+  const storedHash =
+    existingOwner.passwordHash ||
+    (await dbGetAdminCredential('admin_password_hash').catch(() => null));
+  if (!storedHash || !verifyPasswordHash(currentPassword, storedHash)) {
+    return { ok: false, error: 'الباسورد الحالي غلط' };
+  }
+
+  const emailChanged =
+    Boolean(newEmailRaw) && newEmailRaw !== existingOwner.email.toLowerCase();
+  if (newEmailRaw && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmailRaw)) {
+    return { ok: false, error: 'الإيميل الجديد غير صالح' };
+  }
+
+  if (newPassword) {
+    if (newPassword.length < 6) {
+      return { ok: false, error: 'الباسورد الجديد لازم يكون 6 أحرف على الأقل' };
+    }
+    if (confirmPassword !== newPassword) {
+      return { ok: false, error: 'تأكيد الباسورد الجديد مش مطابق' };
+    }
+  }
+
+  if (!emailChanged && !newPassword) {
+    return { ok: false, error: 'اكتب إيميل جديد أو باسورد جديد للتعديل' };
+  }
+
+  const nextEmail = emailChanged ? newEmailRaw : existingOwner.email.toLowerCase();
+  const nextHash = newPassword ? hashPassword(newPassword) : storedHash;
+
+  await dbUpsertOwnerAdmin({
+    email: nextEmail,
+    name: existingOwner.name || 'Admin',
+    passwordHash: nextHash,
+  });
+  await dbSetAdminCredential('admin_password_hash', nextHash);
+  await bumpSessionVersion();
+
+  return {
+    ok: true,
+    email: nextEmail,
+    loggedOut: true,
+  };
 }
 
 function verifyCookieMutationOrigin(req: Request): boolean {

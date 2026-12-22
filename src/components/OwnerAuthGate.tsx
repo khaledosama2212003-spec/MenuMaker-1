@@ -86,7 +86,7 @@ export function OwnerAuthGate({
         : await apiSetupAdminPassword({
             email: trimmedEmail,
             password: trimmedPw,
-            name: 'Khaled',
+            name: 'Admin',
           });
 
       if (result.ok && result.token) {
@@ -134,11 +134,11 @@ export function OwnerAuthGate({
                 <h1 className="text-lg font-extrabold text-slate-900">
                   {isConfigured
                     ? isRtl
-                      ? 'دخول مالك الأداة — خالد'
-                      : 'Tool Owner Login — Khaled'
+                      ? 'دخول مالك الأداة — Admin'
+                      : 'Tool Owner Login — Admin'
                     : isRtl
-                    ? 'تفعيل حساب مالك الأداة — خالد'
-                    : 'Activate Owner Account — Khaled'}
+                    ? 'تفعيل حساب مالك الأداة — Admin'
+                    : 'Activate Owner Account — Admin'}
                 </h1>
                 <p className="text-xs text-slate-500">
                   {isConfigured
@@ -156,8 +156,8 @@ export function OwnerAuthGate({
               <UserCheck className="w-4 h-4 text-amber-700 shrink-0" />
               <span>
                 {isRtl
-                  ? 'صلاحية الدخول مخصصة لمالك الأداة (خالد) فقط'
-                  : 'Access restricted strictly to Tool Owner (Khaled)'}
+                  ? 'صلاحية الدخول مخصصة لمالك الأداة (Admin) فقط'
+                  : 'Access restricted strictly to Tool Owner (Admin)'}
               </span>
             </div>
 

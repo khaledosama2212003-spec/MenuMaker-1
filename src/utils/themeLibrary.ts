@@ -46,7 +46,6 @@ export const DEFAULT_LAYOUT_ORDER: TemplateSectionId[] = [
   'offers',
   'categories',
   'branches',
-  'reviews',
   'footer',
 ];
 
