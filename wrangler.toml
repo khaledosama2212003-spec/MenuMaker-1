@@ -1,18 +1,13 @@
-name = "menumaker-"
+name = "menumaker-1"
+pages_build_output_dir = "dist"
 compatibility_date = "2026-12-22"
 compatibility_flags = ["nodejs_compat"]
-pages_build_output_dir = "dist"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "nimr_db"
-database_id = "1d07bf43-a9ce-4cc6-9741-bd1349033c5f"
-
-[[r2_buckets]]
-binding = "IMAGES"
-bucket_name = "nimr-images"
+database_name = "menumaker-db"
+database_id = "6c2be8a2-4848-4153-a4ae-2d1dabb955df"
 
 [[r2_buckets]]
 binding = "BUCKET"
 bucket_name = "menumaker-images"
-

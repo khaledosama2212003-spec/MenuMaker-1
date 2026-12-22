@@ -78,7 +78,7 @@ export function createApiRouter() {
     if (d1) {
       setD1Database(d1);
     }
-    const r2 = (reqEnv?.IMAGES || globalEnv?.IMAGES) as R2Bucket | undefined;
+    const r2 = (reqEnv?.BUCKET || globalEnv?.BUCKET) as R2Bucket | undefined;
     if (r2) {
       setR2Bucket(r2);
     }
@@ -353,7 +353,7 @@ export function createApiRouter() {
     }
   });
 
-  // Cloudflare R2 Media Routes (binding: env.IMAGES)
+  // Cloudflare R2 Media Routes (binding: env.BUCKET)
   router.post('/media/upload', requireAdminAuth, async (req, res) => {
     try {
       const dataUrl = String(req.body?.dataUrl || '').trim();

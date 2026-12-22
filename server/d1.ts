@@ -30,7 +30,7 @@ export interface D1Database {
 
 export interface CloudflareEnv {
   DB?: D1Database;
-  IMAGES?: unknown;
+  BUCKET?: unknown;
   ADMIN_EMAIL?: string;
   ADMIN_PASSWORD?: string;
   OWNER_EMAIL?: string;
@@ -41,6 +41,7 @@ export interface CloudflareEnv {
 let activeD1Database: D1Database | null = null;
 let d1SchemaReady = false;
 let d1SchemaReadyFor: D1Database | null = null;
+let d1SchemaInitPromise: Promise<void> | null = null;
 
 function getGlobalCloudflareEnv(): CloudflareEnv | undefined {
   const g = globalThis as unknown as {
@@ -59,6 +60,7 @@ export function setD1Database(db: D1Database | null): void {
     activeD1Database = db;
     d1SchemaReady = false;
     d1SchemaReadyFor = null;
+    d1SchemaInitPromise = null;
   }
 }
 
@@ -298,22 +300,6 @@ async function seedPrimaryOwnerIfNeeded(
   db: D1Database,
   env?: CloudflareEnv
 ): Promise<void> {
-  // Seed from Cloudflare env vars ONLY the very first time when the users table is completely empty.
-  // Once any user exists in D1, login and admin credentials are read strictly from D1.
-  const countRow = await db
-    .prepare(`SELECT COUNT(*) AS cnt FROM users`)
-    .first<{ cnt?: number }>();
-  if (Number(countRow?.cnt || 0) > 0) {
-    return;
-  }
-
-  const adminCountRow = await db
-    .prepare(`SELECT COUNT(*) AS cnt FROM admins`)
-    .first<{ cnt?: number }>();
-  if (Number(adminCountRow?.cnt || 0) > 0) {
-    return;
-  }
-
   const globalEnv = getGlobalCloudflareEnv();
   const seedEmail = (
     env?.ADMIN_EMAIL ||
@@ -340,23 +326,129 @@ async function seedPrimaryOwnerIfNeeded(
     return;
   }
 
-  const passwordHash = hashSeedPassword(seedPassword);
-  const ownerId = 'owner-admin';
+  const envDigest = crypto
+    .createHash('sha256')
+    .update(`${seedEmail}\n${seedPassword}`)
+    .digest('hex');
 
-  await db.batch([
-    db
-      .prepare(
-        `INSERT INTO users (id, email, name, role, password_hash, updated_at)
-         VALUES (?, ?, 'Admin', 'owner', ?, CURRENT_TIMESTAMP)`
-      )
-      .bind(ownerId, seedEmail, passwordHash),
-    db
-      .prepare(
-        `INSERT INTO admins (id, email, name, role, password_hash, updated_at)
-         VALUES (?, ?, 'Admin', 'owner', ?, CURRENT_TIMESTAMP)`
-      )
-      .bind(ownerId, seedEmail, passwordHash),
-  ]);
+  const syncRow = await db
+    .prepare(`SELECT value FROM admin_credentials WHERE key = 'env_admin_sync_hash' LIMIT 1`)
+    .first<{ value?: string | null }>()
+    .catch(() => null);
+  const storedSync = syncRow?.value ? String(syncRow.value) : null;
+
+  const existingUser = await db
+    .prepare(`SELECT id, email, password_hash FROM users WHERE role = 'owner' LIMIT 1`)
+    .first<{ id?: string; email?: string; password_hash?: string }>();
+  const existingAdmin = await db
+    .prepare(`SELECT id, email, password_hash FROM admins WHERE role = 'owner' LIMIT 1`)
+    .first<{ id?: string; email?: string; password_hash?: string }>();
+
+  const existingOwner = existingUser || existingAdmin;
+
+  if (!existingOwner) {
+    const passwordHash = hashSeedPassword(seedPassword);
+    const ownerId = 'owner-admin';
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO users (id, email, name, role, password_hash, updated_at)
+           VALUES (?, ?, 'Admin', 'owner', ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(email) DO UPDATE SET
+             name = 'Admin',
+             role = 'owner',
+             password_hash = excluded.password_hash,
+             updated_at = CURRENT_TIMESTAMP`
+        )
+        .bind(ownerId, seedEmail, passwordHash),
+      db
+        .prepare(
+          `INSERT INTO admins (id, email, name, role, password_hash, updated_at)
+           VALUES (?, ?, 'Admin', 'owner', ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(email) DO UPDATE SET
+             name = 'Admin',
+             role = 'owner',
+             password_hash = excluded.password_hash,
+             updated_at = CURRENT_TIMESTAMP`
+        )
+        .bind(ownerId, seedEmail, passwordHash),
+      db
+        .prepare(
+          `INSERT INTO admin_credentials (key, value, updated_at) VALUES ('admin_password_hash', ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`
+        )
+        .bind(passwordHash),
+      db
+        .prepare(
+          `INSERT INTO admin_credentials (key, value, updated_at) VALUES ('env_admin_sync_hash', ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`
+        )
+        .bind(envDigest),
+    ]);
+    return;
+  }
+
+  if (storedSync !== envDigest) {
+    const passwordHash = hashSeedPassword(seedPassword);
+    const stmts: D1PreparedStatement[] = [];
+    if (existingUser?.id) {
+      stmts.push(
+        db
+          .prepare(`DELETE FROM users WHERE lower(email) = ? AND id != ?`)
+          .bind(seedEmail, existingUser.id),
+        db
+          .prepare(
+            `UPDATE users SET email = ?, name = 'Admin', role = 'owner', password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+          )
+          .bind(seedEmail, passwordHash, existingUser.id)
+      );
+    } else {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO users (id, email, name, role, password_hash, updated_at)
+             VALUES ('owner-admin', ?, 'Admin', 'owner', ?, CURRENT_TIMESTAMP)`
+          )
+          .bind(seedEmail, passwordHash)
+      );
+    }
+    if (existingAdmin?.id) {
+      stmts.push(
+        db
+          .prepare(`DELETE FROM admins WHERE lower(email) = ? AND id != ?`)
+          .bind(seedEmail, existingAdmin.id),
+        db
+          .prepare(
+            `UPDATE admins SET email = ?, name = 'Admin', role = 'owner', password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+          )
+          .bind(seedEmail, passwordHash, existingAdmin.id)
+      );
+    } else {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO admins (id, email, name, role, password_hash, updated_at)
+             VALUES ('owner-admin', ?, 'Admin', 'owner', ?, CURRENT_TIMESTAMP)`
+          )
+          .bind(seedEmail, passwordHash)
+      );
+    }
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO admin_credentials (key, value, updated_at) VALUES ('admin_password_hash', ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`
+        )
+        .bind(passwordHash),
+      db
+        .prepare(
+          `INSERT INTO admin_credentials (key, value, updated_at) VALUES ('env_admin_sync_hash', ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`
+        )
+        .bind(envDigest)
+    );
+    await db.batch(stmts);
+  }
 }
 
 export async function ensureD1Schema(
@@ -369,86 +461,93 @@ export async function ensureD1Schema(
   if (!db) return null;
 
   if (!d1SchemaReady || d1SchemaReadyFor !== db || force) {
-    for (const stmt of D1_SCHEMA_STATEMENTS) {
-      await db.prepare(stmt).run();
-    }
-    const ensureColumns = async (
-      tableName: 'users' | 'admins' | 'menus',
-      columns: Array<{ name: string; alterSql: string }>
-    ) => {
-      try {
-        const info = await db
-          .prepare(`PRAGMA table_info(${tableName})`)
-          .all<{ name?: string }>();
-        const existing = new Set(
-          (info.results || []).map((r) => String(r.name || '').toLowerCase())
-        );
-        for (const col of columns) {
-          if (!existing.has(col.name.toLowerCase())) {
-            await db.prepare(col.alterSql).run();
-          }
+    if (!d1SchemaInitPromise || force) {
+      d1SchemaInitPromise = (async () => {
+        for (const stmt of D1_SCHEMA_STATEMENTS) {
+          await db.prepare(stmt).run();
         }
-      } catch {
-        // Ignore if already added or unsupported
-      }
-    };
+        const ensureColumns = async (
+          tableName: 'users' | 'admins' | 'menus',
+          columns: Array<{ name: string; alterSql: string }>
+        ) => {
+          try {
+            const info = await db
+              .prepare(`PRAGMA table_info(${tableName})`)
+              .all<{ name?: string }>();
+            const existing = new Set(
+              (info.results || []).map((r) => String(r.name || '').toLowerCase())
+            );
+            for (const col of columns) {
+              if (!existing.has(col.name.toLowerCase())) {
+                await db.prepare(col.alterSql).run();
+              }
+            }
+          } catch {
+            // Ignore if already added or unsupported
+          }
+        };
 
-    await ensureColumns('users', [
-      {
-        name: 'name',
-        alterSql: `ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
-      },
-      {
-        name: 'role',
-        alterSql: `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
-      },
-      {
-        name: 'password_hash',
-        alterSql: `ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
-      },
-      {
-        name: 'created_at',
-        alterSql: `ALTER TABLE users ADD COLUMN created_at TEXT DEFAULT ''`,
-      },
-      {
-        name: 'updated_at',
-        alterSql: `ALTER TABLE users ADD COLUMN updated_at TEXT DEFAULT ''`,
-      },
-    ]);
+        await ensureColumns('users', [
+          {
+            name: 'name',
+            alterSql: `ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
+          },
+          {
+            name: 'role',
+            alterSql: `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
+          },
+          {
+            name: 'password_hash',
+            alterSql: `ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
+          },
+          {
+            name: 'created_at',
+            alterSql: `ALTER TABLE users ADD COLUMN created_at TEXT DEFAULT ''`,
+          },
+          {
+            name: 'updated_at',
+            alterSql: `ALTER TABLE users ADD COLUMN updated_at TEXT DEFAULT ''`,
+          },
+        ]);
 
-    await ensureColumns('admins', [
-      {
-        name: 'name',
-        alterSql: `ALTER TABLE admins ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
-      },
-      {
-        name: 'role',
-        alterSql: `ALTER TABLE admins ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
-      },
-      {
-        name: 'password_hash',
-        alterSql: `ALTER TABLE admins ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
-      },
-      {
-        name: 'created_at',
-        alterSql: `ALTER TABLE admins ADD COLUMN created_at TEXT DEFAULT ''`,
-      },
-      {
-        name: 'updated_at',
-        alterSql: `ALTER TABLE admins ADD COLUMN updated_at TEXT DEFAULT ''`,
-      },
-    ]);
+        await ensureColumns('admins', [
+          {
+            name: 'name',
+            alterSql: `ALTER TABLE admins ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
+          },
+          {
+            name: 'role',
+            alterSql: `ALTER TABLE admins ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
+          },
+          {
+            name: 'password_hash',
+            alterSql: `ALTER TABLE admins ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
+          },
+          {
+            name: 'created_at',
+            alterSql: `ALTER TABLE admins ADD COLUMN created_at TEXT DEFAULT ''`,
+          },
+          {
+            name: 'updated_at',
+            alterSql: `ALTER TABLE admins ADD COLUMN updated_at TEXT DEFAULT ''`,
+          },
+        ]);
 
-    await ensureColumns('menus', [
-      {
-        name: 'menu_status',
-        alterSql: `ALTER TABLE menus ADD COLUMN menu_status TEXT DEFAULT 'active'`,
-      },
-    ]);
+        await ensureColumns('menus', [
+          {
+            name: 'menu_status',
+            alterSql: `ALTER TABLE menus ADD COLUMN menu_status TEXT DEFAULT 'active'`,
+          },
+        ]);
 
-    await seedPrimaryOwnerIfNeeded(db, env);
-    d1SchemaReady = true;
-    d1SchemaReadyFor = db;
+        await seedPrimaryOwnerIfNeeded(db, env);
+        d1SchemaReady = true;
+        d1SchemaReadyFor = db;
+      })().finally(() => {
+        d1SchemaInitPromise = null;
+      });
+    }
+    await d1SchemaInitPromise;
   }
 
   return db;

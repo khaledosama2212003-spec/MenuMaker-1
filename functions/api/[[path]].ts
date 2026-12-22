@@ -1,8 +1,8 @@
 // Native Cloudflare Pages Function for /api/*
 // Runs directly on Cloudflare Workers runtime using bindings:
 //   - env.DB     (Cloudflare D1 database)
-//   - env.IMAGES (Cloudflare R2 bucket)
-//   - env.ADMIN_EMAIL / env.ADMIN_PASSWORD (used ONLY once when `users` table is empty)
+//   - env.BUCKET (Cloudflare R2 bucket)
+//   - env.ADMIN_EMAIL / env.ADMIN_PASSWORD (auto-seeds admin if missing & syncs on env change)
 //   - env.SESSION_SECRET (optional; falls back to secret stored in D1 `admin_credentials`)
 
 interface D1Meta {
@@ -55,7 +55,6 @@ interface R2Bucket {
 
 interface CloudflareEnv {
   DB?: D1Database;
-  IMAGES?: R2Bucket;
   BUCKET?: R2Bucket;
   ADMIN_EMAIL?: string;
   ADMIN_PASSWORD?: string;
@@ -486,7 +485,13 @@ function getEnvSeedCredentials(env: CloudflareEnv): { email: string; password: s
   };
 }
 
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return bytesToHex(new Uint8Array(digest));
+}
+
 let schemaReadyFor: D1Database | null = null;
+let schemaInitPromise: Promise<void> | null = null;
 
 async function ensureSchemaAndSeed(env: CloudflareEnv): Promise<D1Database> {
   const db = env.DB;
@@ -495,113 +500,149 @@ async function ensureSchemaAndSeed(env: CloudflareEnv): Promise<D1Database> {
   }
 
   if (schemaReadyFor !== db) {
-    for (const stmt of D1_SCHEMA_STATEMENTS) {
-      await db.prepare(stmt).run();
-    }
-    const ensureColumns = async (
-      tableName: 'users' | 'admins' | 'menus',
-      columns: Array<{ name: string; alterSql: string }>
-    ) => {
-      try {
-        const info = await db
-          .prepare(`PRAGMA table_info(${tableName})`)
-          .all<{ name?: string }>();
-        const existing = new Set(
-          (info.results || []).map((r) => String(r.name || '').toLowerCase())
-        );
-        for (const col of columns) {
-          if (!existing.has(col.name.toLowerCase())) {
-            await db.prepare(col.alterSql).run();
+    if (!schemaInitPromise) {
+      schemaInitPromise = (async () => {
+        for (const stmt of D1_SCHEMA_STATEMENTS) {
+          await db.prepare(stmt).run();
+        }
+        const ensureColumns = async (
+          tableName: 'users' | 'admins' | 'menus',
+          columns: Array<{ name: string; alterSql: string }>
+        ) => {
+          try {
+            const info = await db
+              .prepare(`PRAGMA table_info(${tableName})`)
+              .all<{ name?: string }>();
+            const existing = new Set(
+              (info.results || []).map((r) => String(r.name || '').toLowerCase())
+            );
+            for (const col of columns) {
+              if (!existing.has(col.name.toLowerCase())) {
+                await db.prepare(col.alterSql).run();
+              }
+            }
+          } catch {
+            // Ignore if already added or unsupported
+          }
+        };
+
+        await ensureColumns('users', [
+          {
+            name: 'name',
+            alterSql: `ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
+          },
+          {
+            name: 'role',
+            alterSql: `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
+          },
+          {
+            name: 'password_hash',
+            alterSql: `ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
+          },
+          {
+            name: 'created_at',
+            alterSql: `ALTER TABLE users ADD COLUMN created_at TEXT DEFAULT ''`,
+          },
+          {
+            name: 'updated_at',
+            alterSql: `ALTER TABLE users ADD COLUMN updated_at TEXT DEFAULT ''`,
+          },
+        ]);
+
+        await ensureColumns('admins', [
+          {
+            name: 'name',
+            alterSql: `ALTER TABLE admins ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
+          },
+          {
+            name: 'role',
+            alterSql: `ALTER TABLE admins ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
+          },
+          {
+            name: 'password_hash',
+            alterSql: `ALTER TABLE admins ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
+          },
+          {
+            name: 'created_at',
+            alterSql: `ALTER TABLE admins ADD COLUMN created_at TEXT DEFAULT ''`,
+          },
+          {
+            name: 'updated_at',
+            alterSql: `ALTER TABLE admins ADD COLUMN updated_at TEXT DEFAULT ''`,
+          },
+        ]);
+
+        await ensureColumns('menus', [
+          {
+            name: 'menu_status',
+            alterSql: `ALTER TABLE menus ADD COLUMN menu_status TEXT DEFAULT 'active'`,
+          },
+        ]);
+
+        const seed = getEnvSeedCredentials(env);
+        if (seed.email && seed.password) {
+          const existingOwner = await getOwnerAdmin(db);
+          const envDigest = await sha256Hex(`${seed.email}\n${seed.password}`);
+          const storedSync = await getAdminCred(db, 'env_admin_sync_hash');
+
+          if (!existingOwner) {
+            const hash = await hashPassword(seed.password);
+            await db.batch([
+              db
+                .prepare(
+                  `INSERT INTO users (id, email, name, role, password_hash, updated_at)
+                   VALUES ('owner-admin', ?, 'Admin', 'owner', ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(email) DO UPDATE SET
+                     name = 'Admin',
+                     role = 'owner',
+                     password_hash = excluded.password_hash,
+                     updated_at = CURRENT_TIMESTAMP`
+                )
+                .bind(seed.email, hash),
+              db
+                .prepare(
+                  `INSERT INTO admins (id, email, name, role, password_hash, updated_at)
+                   VALUES ('owner-admin', ?, 'Admin', 'owner', ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(email) DO UPDATE SET
+                     name = 'Admin',
+                     role = 'owner',
+                     password_hash = excluded.password_hash,
+                     updated_at = CURRENT_TIMESTAMP`
+                )
+                .bind(seed.email, hash),
+            ]);
+            await setAdminCred(db, 'admin_password_hash', hash);
+            await setAdminCred(db, 'env_admin_sync_hash', envDigest);
+          } else if (storedSync !== envDigest) {
+            const alreadyMatches =
+              existingOwner.email === seed.email &&
+              Boolean(existingOwner.passwordHash) &&
+              (await verifyPassword(seed.password, existingOwner.passwordHash));
+
+            if (alreadyMatches) {
+              await setAdminCred(db, 'env_admin_sync_hash', envDigest);
+            } else {
+              const hash = await hashPassword(seed.password);
+              await updateOwnerAdminInPlace(db, {
+                email: seed.email,
+                name: existingOwner.name || 'Admin',
+                passwordHash: hash,
+              });
+              await setAdminCred(db, 'admin_password_hash', hash);
+              await setAdminCred(db, 'env_admin_sync_hash', envDigest);
+              if (storedSync) {
+                await bumpSessionVersion(db);
+              }
+            }
           }
         }
-      } catch {
-        // Ignore if already added or unsupported
-      }
-    };
 
-    await ensureColumns('users', [
-      {
-        name: 'name',
-        alterSql: `ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
-      },
-      {
-        name: 'role',
-        alterSql: `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
-      },
-      {
-        name: 'password_hash',
-        alterSql: `ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
-      },
-      {
-        name: 'created_at',
-        alterSql: `ALTER TABLE users ADD COLUMN created_at TEXT DEFAULT ''`,
-      },
-      {
-        name: 'updated_at',
-        alterSql: `ALTER TABLE users ADD COLUMN updated_at TEXT DEFAULT ''`,
-      },
-    ]);
-
-    await ensureColumns('admins', [
-      {
-        name: 'name',
-        alterSql: `ALTER TABLE admins ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
-      },
-      {
-        name: 'role',
-        alterSql: `ALTER TABLE admins ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
-      },
-      {
-        name: 'password_hash',
-        alterSql: `ALTER TABLE admins ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
-      },
-      {
-        name: 'created_at',
-        alterSql: `ALTER TABLE admins ADD COLUMN created_at TEXT DEFAULT ''`,
-      },
-      {
-        name: 'updated_at',
-        alterSql: `ALTER TABLE admins ADD COLUMN updated_at TEXT DEFAULT ''`,
-      },
-    ]);
-
-    await ensureColumns('menus', [
-      {
-        name: 'menu_status',
-        alterSql: `ALTER TABLE menus ADD COLUMN menu_status TEXT DEFAULT 'active'`,
-      },
-    ]);
-
-    schemaReadyFor = db;
-  }
-
-  // First-time seed ONLY when `users` and `admins` are completely empty
-  const userCountRow = await db
-    .prepare(`SELECT COUNT(*) AS cnt FROM users`)
-    .first<{ cnt?: number }>();
-  const adminCountRow = await db
-    .prepare(`SELECT COUNT(*) AS cnt FROM admins`)
-    .first<{ cnt?: number }>();
-
-  if (Number(userCountRow?.cnt || 0) === 0 && Number(adminCountRow?.cnt || 0) === 0) {
-    const seed = getEnvSeedCredentials(env);
-    if (seed.email && seed.password) {
-      const hash = await hashPassword(seed.password);
-      await db.batch([
-        db
-          .prepare(
-            `INSERT INTO users (id, email, name, role, password_hash, updated_at)
-             VALUES ('owner-admin', ?, 'Admin', 'owner', ?, CURRENT_TIMESTAMP)`
-          )
-          .bind(seed.email, hash),
-        db
-          .prepare(
-            `INSERT INTO admins (id, email, name, role, password_hash, updated_at)
-             VALUES ('owner-admin', ?, 'Admin', 'owner', ?, CURRENT_TIMESTAMP)`
-          )
-          .bind(seed.email, hash),
-      ]);
+        schemaReadyFor = db;
+      })().finally(() => {
+        schemaInitPromise = null;
+      });
     }
+    await schemaInitPromise;
   }
 
   return db;
@@ -1105,7 +1146,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         ok: false,
         dbMode: 'd1',
         d1Configured: false,
-        r2Configured: Boolean(env.IMAGES),
+        r2Configured: Boolean(env.BUCKET),
         error: 'Cloudflare D1 binding (DB) is missing',
       });
     }
@@ -1116,7 +1157,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         ok: true,
         dbMode: 'd1',
         d1Configured: true,
-        r2Configured: Boolean(env.IMAGES),
+        r2Configured: Boolean(env.BUCKET),
       });
     } catch (err: any) {
       return jsonResponse(
@@ -1124,7 +1165,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
           ok: false,
           dbMode: 'd1',
           d1Configured: true,
-          r2Configured: Boolean(env.IMAGES),
+          r2Configured: Boolean(env.BUCKET),
           error: err?.message || 'Cloudflare D1 error',
         },
         500
@@ -1132,18 +1173,18 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     }
   }
 
-  // Serve R2 media objects publicly (only needs env.IMAGES)
+  // Serve R2 media objects publicly (only needs env.BUCKET)
   if (method === 'GET' && p0 === 'media' && p1 && p2) {
     const folder = p1.toLowerCase();
     const filename = sanitizeFilename(p2);
     if (!ALLOWED_FOLDERS.has(folder) || !filename) {
       return jsonResponse({ error: 'Invalid media path' }, 400);
     }
-    if (!env.IMAGES) {
-      return jsonResponse({ error: 'Cloudflare R2 binding (IMAGES) is not configured' }, 503);
+    if (!env.BUCKET) {
+      return jsonResponse({ error: 'Cloudflare R2 binding (BUCKET) is not configured' }, 503);
     }
     const key = `${folder}/${filename}`;
-    const obj = await env.IMAGES.get(key);
+    const obj = await env.BUCKET.get(key);
     if (!obj) {
       return jsonResponse({ error: 'Media not found' }, 404);
     }
@@ -1360,9 +1401,9 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     if (method === 'POST' && p0 === 'media' && p1 === 'upload') {
       const denied = await requireAuth(request, db, env);
       if (denied) return denied;
-      if (!env.IMAGES) {
+      if (!env.BUCKET) {
         return jsonResponse(
-          { ok: false, error: 'حاوية Cloudflare R2 (الربط: IMAGES) غير مربوطة في إعدادات Pages.' },
+          { ok: false, error: 'حاوية Cloudflare R2 (الربط: BUCKET) غير مربوطة في إعدادات Pages.' },
           503
         );
       }
@@ -1413,7 +1454,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       const key = `${folder}/${stem}-${Date.now()}-${randHex}.${ext}`;
       const contentType = mimeType === 'image/jpg' ? 'image/jpeg' : mimeType;
 
-      await env.IMAGES.put(key, bytes, {
+      await env.BUCKET.put(key, bytes, {
         httpMetadata: {
           contentType,
           cacheControl: 'public, max-age=31536000, immutable',
@@ -1440,16 +1481,13 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       if (!publicId) return jsonResponse({ error: 'public_id is required' }, 400);
       const res = await db.prepare(`DELETE FROM images WHERE public_id = ?`).bind(publicId).run();
       let r2Deleted = false;
-      if (env.IMAGES) {
-        const parts = publicId.split('/');
-        if (parts.length === 2 && ALLOWED_FOLDERS.has(parts[0]) && sanitizeFilename(parts[1])) {
-          await env.IMAGES.delete(`${parts[0]}/${sanitizeFilename(parts[1])}`);
-          r2Deleted = true;
-        }
-      }
       if (env.BUCKET) {
         const cleanKey = publicId.replace(/^\/api\/files\//, '');
-        if (/^[a-zA-Z0-9._-]+$/.test(cleanKey) && !cleanKey.includes('..')) {
+        const parts = cleanKey.split('/');
+        if (parts.length === 2 && ALLOWED_FOLDERS.has(parts[0]) && sanitizeFilename(parts[1])) {
+          await env.BUCKET.delete(`${parts[0]}/${sanitizeFilename(parts[1])}`);
+          r2Deleted = true;
+        } else if (/^[a-zA-Z0-9._-]+$/.test(cleanKey) && !cleanKey.includes('..')) {
           await env.BUCKET.delete(cleanKey);
           r2Deleted = true;
         }

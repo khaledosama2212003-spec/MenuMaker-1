@@ -105,9 +105,8 @@ export function verifyPasswordHash(password: string, stored: string): boolean {
 }
 
 /**
- * Seeds the primary owner ONLY when the database users table is completely empty.
- * Once a user record exists in D1, login always reads strictly from D1 and ignores
- * ADMIN_EMAIL / ADMIN_PASSWORD environment variables.
+ * Ensures the primary owner exists in D1 (seeding from ADMIN_EMAIL / ADMIN_PASSWORD if empty)
+ * and updates the stored owner credentials whenever ADMIN_EMAIL / ADMIN_PASSWORD change in env.
  */
 async function ensureInitialOwnerSeeded(): Promise<{
   email: string;
@@ -116,33 +115,51 @@ async function ensureInitialOwnerSeeded(): Promise<{
 } | null> {
   const userCount = await dbCountUsers();
   const dbOwner = await dbGetOwnerAdmin();
+  const envEmail = getEnvAdminEmail();
+  const envPw = getEnvAdminPassword();
 
-  if (userCount > 0 && dbOwner) {
-    return {
-      email: dbOwner.email.toLowerCase(),
-      name: dbOwner.name || 'Admin',
-      passwordHash: dbOwner.passwordHash || '',
-    };
-  }
+  if (envEmail && envPw) {
+    const envDigest = crypto
+      .createHash('sha256')
+      .update(`${envEmail}\n${envPw}`)
+      .digest('hex');
+    const storedSync = await dbGetAdminCredential('env_admin_sync_hash').catch(
+      () => null
+    );
 
-  if (userCount === 0 && !dbOwner) {
-    const envEmail = getEnvAdminEmail();
-    const envPw = getEnvAdminPassword();
-    if (envEmail && envPw) {
-      const passwordHash = hashPassword(envPw);
-      await dbUpsertOwnerAdmin({
-        email: envEmail,
-        name: 'Admin',
-        passwordHash,
-      });
-      await dbSetAdminCredential('admin_password_hash', passwordHash).catch(
-        () => undefined
-      );
-      return {
-        email: envEmail,
-        name: 'Admin',
-        passwordHash,
-      };
+    if (!dbOwner || userCount === 0 || storedSync !== envDigest) {
+      const alreadyMatches =
+        dbOwner &&
+        dbOwner.email.toLowerCase() === envEmail &&
+        Boolean(dbOwner.passwordHash) &&
+        verifyPasswordHash(envPw, dbOwner.passwordHash);
+
+      if (alreadyMatches) {
+        await dbSetAdminCredential('env_admin_sync_hash', envDigest).catch(
+          () => undefined
+        );
+      } else {
+        const passwordHash = hashPassword(envPw);
+        await dbUpsertOwnerAdmin({
+          email: envEmail,
+          name: dbOwner?.name || 'Admin',
+          passwordHash,
+        });
+        await dbSetAdminCredential('admin_password_hash', passwordHash).catch(
+          () => undefined
+        );
+        await dbSetAdminCredential('env_admin_sync_hash', envDigest).catch(
+          () => undefined
+        );
+        if (storedSync) {
+          await bumpSessionVersion().catch(() => undefined);
+        }
+        return {
+          email: envEmail,
+          name: dbOwner?.name || 'Admin',
+          passwordHash,
+        };
+      }
     }
   }
 

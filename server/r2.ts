@@ -60,19 +60,19 @@ export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
 export const MAX_VIDEO_BYTES = 25 * 1024 * 1024; // 25 MB
 
 const R2_NOT_CONFIGURED_ERROR =
-  'Cloudflare R2 binding (IMAGES) is not configured. Bind your R2 bucket as IMAGES in Cloudflare Pages/Workers settings.';
+  'Cloudflare R2 binding (BUCKET) is not configured. Bind your R2 bucket as BUCKET in Cloudflare Pages/Workers settings.';
 
 let activeR2Bucket: R2Bucket | null = null;
 
 function getGlobalR2Bucket(): R2Bucket | null {
   const g = globalThis as unknown as {
-    __CF_ENV__?: { IMAGES?: R2Bucket };
-    env?: { IMAGES?: R2Bucket };
-    IMAGES?: R2Bucket;
+    __CF_ENV__?: { BUCKET?: R2Bucket };
+    env?: { BUCKET?: R2Bucket };
+    BUCKET?: R2Bucket;
   };
-  if (g.__CF_ENV__?.IMAGES) return g.__CF_ENV__.IMAGES;
-  if (g.env?.IMAGES) return g.env.IMAGES;
-  if (g.IMAGES) return g.IMAGES;
+  if (g.__CF_ENV__?.BUCKET) return g.__CF_ENV__.BUCKET;
+  if (g.env?.BUCKET) return g.env.BUCKET;
+  if (g.BUCKET) return g.BUCKET;
   return null;
 }
 
@@ -80,13 +80,13 @@ export function setR2Bucket(bucket: R2Bucket | null): void {
   activeR2Bucket = bucket;
 }
 
-export function getR2Bucket(env?: { IMAGES?: R2Bucket }): R2Bucket | null {
-  if (env?.IMAGES) return env.IMAGES;
+export function getR2Bucket(env?: { BUCKET?: R2Bucket }): R2Bucket | null {
+  if (env?.BUCKET) return env.BUCKET;
   if (activeR2Bucket) return activeR2Bucket;
   return getGlobalR2Bucket();
 }
 
-export function isR2Configured(env?: { IMAGES?: R2Bucket }): boolean {
+export function isR2Configured(env?: { BUCKET?: R2Bucket }): boolean {
   return Boolean(getR2Bucket(env));
 }
 
