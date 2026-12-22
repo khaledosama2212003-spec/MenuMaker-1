@@ -16,21 +16,33 @@ import {
   getBackupReminderStatus,
   restoreSqlBackup,
 } from './backup.js';
-import { setD1Database, type CloudflareEnv } from './d1.js';
+import { setCloudflareEnv, setD1Database, type CloudflareEnv } from './d1.js';
 import {
+  dbCreateBranch,
+  dbCreateDeliveryZone,
   dbCreateOrder,
+  dbDeleteBranch,
+  dbDeleteDeliveryZone,
   dbDeleteMedia,
   dbGetAllTemplateSettings,
   dbGetHealth,
   dbGetMenuAnalytics,
   dbGetMenuByShortCode,
+  dbGetPublicDeliveryOptions,
+  dbListBranches,
+  dbListDeliveryZones,
   dbListMenus,
   dbListOrders,
   dbPermanentDeleteMenu,
+  dbResolveOrderDeliverySelection,
   dbRestoreMenu,
   dbSaveTemplateSettings,
+  dbToggleBranch,
+  dbToggleDeliveryZone,
   dbTrackMenuAnalyticsEvent,
   dbTrashMenus,
+  dbUpdateBranch,
+  dbUpdateDeliveryZone,
   dbUpdateMenuStatus,
   dbUpdateOrderStatus,
   dbUpsertMenu,
@@ -68,17 +80,29 @@ function getErrorStatus(err: unknown, fallback = 500): number {
   return fallback;
 }
 
-export function createApiRouter() {
+function getReqEnv(req: express.Request): CloudflareEnv | undefined {
+  return (
+    (req as unknown as { cfEnv?: CloudflareEnv; env?: CloudflareEnv }).cfEnv ||
+    (req as unknown as { env?: CloudflareEnv }).env
+  );
+}
+
+export function createApiRouter(boundEnv?: CloudflareEnv) {
   const router = express.Router();
   router.use((req, _res, next) => {
     const reqEnv = (req as unknown as { env?: CloudflareEnv; cfEnv?: CloudflareEnv })
       .env || (req as unknown as { cfEnv?: CloudflareEnv }).cfEnv;
     const globalEnv = (globalThis as unknown as { __CF_ENV__?: CloudflareEnv }).__CF_ENV__;
-    const d1 = reqEnv?.DB || globalEnv?.DB;
+    const effectiveEnv = reqEnv || boundEnv || globalEnv;
+    if (effectiveEnv) {
+      setCloudflareEnv(effectiveEnv);
+      (req as unknown as { cfEnv?: CloudflareEnv }).cfEnv = effectiveEnv;
+    }
+    const d1 = effectiveEnv?.DB;
     if (d1) {
       setD1Database(d1);
     }
-    const r2 = (reqEnv?.BUCKET || globalEnv?.BUCKET) as R2Bucket | undefined;
+    const r2 = effectiveEnv?.BUCKET as R2Bucket | undefined;
     if (r2) {
       setR2Bucket(r2);
     }
@@ -86,9 +110,9 @@ export function createApiRouter() {
   });
   router.use(express.json({ limit: '36mb' }));
 
-  router.get('/health', async (_req, res) => {
+  router.get('/health', async (req, res) => {
     try {
-      const health = await dbGetHealth();
+      const health = await dbGetHealth(getReqEnv(req));
       res.status(health.ok ? 200 : 503).json(health);
     } catch (err: any) {
       res.status(503).json({ ok: false, error: err?.message || 'Health error' });
@@ -102,7 +126,7 @@ export function createApiRouter() {
       const authHeader = req.headers.authorization || '';
       const token = authHeader.replace(/^Bearer\s+/i, '').trim();
       const cookieToken = extractCookieValue(req, 'mm_admin_session');
-      const status = await getAdminAuthStatus(token, cookieToken);
+      const status = await getAdminAuthStatus(token, cookieToken, getReqEnv(req));
       res.json(status);
     } catch (err: any) {
       res
@@ -116,7 +140,12 @@ export function createApiRouter() {
       const email = String(req.body?.email || '');
       const password = String(req.body?.password || '');
       const name = String(req.body?.name || 'Admin');
-      const result = await setupInitialAdminPassword({ email, password, name });
+      const result = await setupInitialAdminPassword({
+        email,
+        password,
+        name,
+        env: getReqEnv(req),
+      });
       if (!result.ok) {
         return res.status(400).json(result);
       }
@@ -135,7 +164,11 @@ export function createApiRouter() {
     try {
       const email = String(req.body?.email || '');
       const password = String(req.body?.password || '');
-      const result = await authenticateAdminLogin({ email, password });
+      const result = await authenticateAdminLogin({
+        email,
+        password,
+        env: getReqEnv(req),
+      });
       if (!result.ok) {
         return res.status(result.statusCode || 401).json(result);
       }
@@ -158,7 +191,7 @@ export function createApiRouter() {
   router.post('/admin/password', requireAdminAuth, async (req, res) => {
     try {
       const password = String(req.body?.password || '');
-      const result = await updateAdminPassword(password);
+      const result = await updateAdminPassword(password, getReqEnv(req));
       if (!result.ok) {
         return res.status(400).json(result);
       }
@@ -198,9 +231,9 @@ export function createApiRouter() {
     }
   });
 
-  router.get('/backup/download', requireAdminAuth, async (_req, res) => {
+  router.get('/backup/download', requireAdminAuth, async (req, res) => {
     try {
-      const dump = await generateSqlBackup();
+      const dump = await generateSqlBackup(getReqEnv(req));
       res.setHeader('Content-Type', 'application/sql; charset=utf-8');
       res.setHeader(
         'Content-Disposition',
@@ -220,7 +253,7 @@ export function createApiRouter() {
       if (!sql.trim()) {
         return res.status(400).json({ error: 'SQL backup content is required' });
       }
-      const result = await restoreSqlBackup(sql);
+      const result = await restoreSqlBackup(sql, getReqEnv(req));
       return res.json(result);
     } catch (err: any) {
       return res.status(400).json({
@@ -239,9 +272,9 @@ export function createApiRouter() {
     }
   });
 
-  router.post('/migrate', requireAdminAuth, async (_req, res) => {
+  router.post('/migrate', requireAdminAuth, async (req, res) => {
     try {
-      const result = await ensureMigrated();
+      const result = await ensureMigrated(getReqEnv(req));
       res.json({ ok: true, ...result });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'Migration failed' });
@@ -507,6 +540,296 @@ export function createApiRouter() {
     }
   });
 
+  // Public Delivery Options & Admin Branches / Delivery Zones CRUD
+  const parseCoord = (raw: unknown, min: number, max: number): number | null | 'invalid' => {
+    if (raw === null || raw === undefined || String(raw).trim() === '') return null;
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num < min || num > max) return 'invalid';
+    return num;
+  };
+
+  router.get('/delivery-options', async (_req, res) => {
+    setNoStoreHeaders(res);
+    try {
+      const options = await dbGetPublicDeliveryOptions();
+      return res.json({ ok: true, ...options });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'Failed to load delivery options',
+      });
+    }
+  });
+
+  router.get('/branches', requireAdminAuth, async (_req, res) => {
+    setNoStoreHeaders(res);
+    try {
+      const branches = await dbListBranches();
+      return res.json({ ok: true, branches });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'Failed to load branches',
+      });
+    }
+  });
+
+  router.post('/branches', requireAdminAuth, async (req, res) => {
+    try {
+      const name = String(req.body?.name || '').trim();
+      const address = String(req.body?.address || '').trim();
+      const phone = String(req.body?.phone || '').trim();
+      const lat = parseCoord(req.body?.latitude, -90, 90);
+      const lng = parseCoord(req.body?.longitude, -180, 180);
+      if (!name) {
+        return res.status(400).json({ ok: false, error: 'اسم الفرع مطلوب' });
+      }
+      if (lat === 'invalid' || lng === 'invalid') {
+        return res.status(400).json({ ok: false, error: 'إحداثيات خط العرض أو الطول غير صالحة' });
+      }
+      if ((lat === null) !== (lng === null)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'يرجى إدخال خط العرض وخط الطول معاً أو تركهما فارغين',
+        });
+      }
+      const sortOrder = Number.isFinite(Number(req.body?.sortOrder))
+        ? Math.round(Number(req.body.sortOrder))
+        : 0;
+      const branch = await dbCreateBranch({
+        name,
+        address,
+        phone,
+        latitude: lat,
+        longitude: lng,
+        isActive: req.body?.isActive !== false,
+        sortOrder,
+      });
+      return res.json({ ok: true, branch });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'Failed to create branch',
+      });
+    }
+  });
+
+  router.put('/branches/:id', requireAdminAuth, async (req, res) => {
+    try {
+      const name = String(req.body?.name || '').trim();
+      const address = String(req.body?.address || '').trim();
+      const phone = String(req.body?.phone || '').trim();
+      const lat = parseCoord(req.body?.latitude, -90, 90);
+      const lng = parseCoord(req.body?.longitude, -180, 180);
+      if (!name) {
+        return res.status(400).json({ ok: false, error: 'اسم الفرع مطلوب' });
+      }
+      if (lat === 'invalid' || lng === 'invalid') {
+        return res.status(400).json({ ok: false, error: 'إحداثيات خط العرض أو الطول غير صالحة' });
+      }
+      if ((lat === null) !== (lng === null)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'يرجى إدخال خط العرض وخط الطول معاً أو تركهما فارغين',
+        });
+      }
+      const sortOrder = Number.isFinite(Number(req.body?.sortOrder))
+        ? Math.round(Number(req.body.sortOrder))
+        : 0;
+      const branch = await dbUpdateBranch(req.params.id, {
+        name,
+        address,
+        phone,
+        latitude: lat,
+        longitude: lng,
+        isActive: req.body?.isActive !== false,
+        sortOrder,
+      });
+      if (!branch) {
+        return res.status(404).json({ ok: false, error: 'الفرع غير موجود' });
+      }
+      return res.json({ ok: true, branch });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'Failed to update branch',
+      });
+    }
+  });
+
+  router.patch('/branches/:id/toggle', requireAdminAuth, async (req, res) => {
+    try {
+      const isActive =
+        typeof req.body?.isActive === 'boolean' ? req.body.isActive : undefined;
+      const branch = await dbToggleBranch(req.params.id, isActive);
+      if (!branch) {
+        return res.status(404).json({ ok: false, error: 'الفرع غير موجود' });
+      }
+      return res.json({ ok: true, branch });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'Failed to toggle branch',
+      });
+    }
+  });
+
+  router.delete('/branches/:id', requireAdminAuth, async (req, res) => {
+    try {
+      const result = await dbDeleteBranch(req.params.id);
+      if (result.notFound) {
+        return res.status(404).json({ ok: false, error: 'الفرع غير موجود' });
+      }
+      if (result.blocked) {
+        return res.status(409).json({
+          ok: false,
+          blocked: true,
+          zonesCount: result.zonesCount,
+          ordersCount: result.ordersCount,
+          error:
+            'لا يمكن حذف هذا الفرع لوجود مناطق توصيل أو طلبات مرتبطة به. يمكنك إيقاف الفرع بدلاً من حذفه.',
+        });
+      }
+      return res.json({ ok: true });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'Failed to delete branch',
+      });
+    }
+  });
+
+  router.get('/delivery-zones', requireAdminAuth, async (req, res) => {
+    setNoStoreHeaders(res);
+    try {
+      const branchId = typeof req.query.branchId === 'string' ? req.query.branchId : '';
+      const zones = await dbListDeliveryZones(branchId || undefined);
+      return res.json({ ok: true, zones });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'Failed to load delivery zones',
+      });
+    }
+  });
+
+  router.post('/delivery-zones', requireAdminAuth, async (req, res) => {
+    try {
+      const branchId = String(req.body?.branchId || '').trim();
+      const name = String(req.body?.name || '').trim();
+      const deliveryFeeNum = Number(req.body?.deliveryFee ?? 0);
+      const estMinutesNum = Number(req.body?.estimatedMinutes ?? 30);
+      if (!branchId) {
+        return res.status(400).json({ ok: false, error: 'يرجى اختيار الفرع التابع له المنطقة' });
+      }
+      if (!name) {
+        return res.status(400).json({ ok: false, error: 'اسم منطقة التوصيل مطلوب' });
+      }
+      if (!Number.isFinite(deliveryFeeNum) || deliveryFeeNum < 0) {
+        return res.status(400).json({ ok: false, error: 'سعر التوصيل غير صالح' });
+      }
+      if (!Number.isFinite(estMinutesNum) || estMinutesNum < 0) {
+        return res.status(400).json({ ok: false, error: 'وقت التوصيل المتوقع غير صالح' });
+      }
+      const sortOrder = Number.isFinite(Number(req.body?.sortOrder))
+        ? Math.round(Number(req.body.sortOrder))
+        : 0;
+      const result = await dbCreateDeliveryZone({
+        branchId,
+        name,
+        deliveryFee: Math.round(deliveryFeeNum * 100) / 100,
+        estimatedMinutes: Math.round(estMinutesNum),
+        isActive: req.body?.isActive !== false,
+        sortOrder,
+      });
+      if ('error' in result && result.error) {
+        return res.status(400).json({ ok: false, error: result.error });
+      }
+      return res.json({ ok: true, zone: result.zone });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'Failed to create delivery zone',
+      });
+    }
+  });
+
+  router.put('/delivery-zones/:id', requireAdminAuth, async (req, res) => {
+    try {
+      const branchId = String(req.body?.branchId || '').trim();
+      const name = String(req.body?.name || '').trim();
+      const deliveryFeeNum = Number(req.body?.deliveryFee ?? 0);
+      const estMinutesNum = Number(req.body?.estimatedMinutes ?? 30);
+      if (!branchId) {
+        return res.status(400).json({ ok: false, error: 'يرجى اختيار الفرع التابع له المنطقة' });
+      }
+      if (!name) {
+        return res.status(400).json({ ok: false, error: 'اسم منطقة التوصيل مطلوب' });
+      }
+      if (!Number.isFinite(deliveryFeeNum) || deliveryFeeNum < 0) {
+        return res.status(400).json({ ok: false, error: 'سعر التوصيل غير صالح' });
+      }
+      if (!Number.isFinite(estMinutesNum) || estMinutesNum < 0) {
+        return res.status(400).json({ ok: false, error: 'وقت التوصيل المتوقع غير صالح' });
+      }
+      const sortOrder = Number.isFinite(Number(req.body?.sortOrder))
+        ? Math.round(Number(req.body.sortOrder))
+        : 0;
+      const result = await dbUpdateDeliveryZone(req.params.id, {
+        branchId,
+        name,
+        deliveryFee: Math.round(deliveryFeeNum * 100) / 100,
+        estimatedMinutes: Math.round(estMinutesNum),
+        isActive: req.body?.isActive !== false,
+        sortOrder,
+      });
+      if ('notFound' in result && result.notFound) {
+        return res.status(404).json({ ok: false, error: 'منطقة التوصيل غير موجودة' });
+      }
+      if ('error' in result && result.error) {
+        return res.status(400).json({ ok: false, error: result.error });
+      }
+      return res.json({ ok: true, zone: result.zone });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'Failed to update delivery zone',
+      });
+    }
+  });
+
+  router.patch('/delivery-zones/:id/toggle', requireAdminAuth, async (req, res) => {
+    try {
+      const isActive =
+        typeof req.body?.isActive === 'boolean' ? req.body.isActive : undefined;
+      const zone = await dbToggleDeliveryZone(req.params.id, isActive);
+      if (!zone) {
+        return res.status(404).json({ ok: false, error: 'منطقة التوصيل غير موجودة' });
+      }
+      return res.json({ ok: true, zone });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'Failed to toggle delivery zone',
+      });
+    }
+  });
+
+  router.delete('/delivery-zones/:id', requireAdminAuth, async (req, res) => {
+    try {
+      const deleted = await dbDeleteDeliveryZone(req.params.id);
+      if (!deleted) {
+        return res.status(404).json({ ok: false, error: 'منطقة التوصيل غير موجودة' });
+      }
+      return res.json({ ok: true });
+    } catch (err: any) {
+      return res.status(getErrorStatus(err)).json({
+        ok: false,
+        error: err?.message || 'Failed to delete delivery zone',
+      });
+    }
+  });
+
   // WhatsApp Customer Orders + Owner Order Management
   router.post('/orders', async (req, res) => {
     try {
@@ -517,6 +840,8 @@ export function createApiRouter() {
       const customerPhone = String(req.body?.customerPhone || '').trim();
       const customerAddress = String(req.body?.customerAddress || '').trim();
       const orderType = req.body?.orderType === 'pickup' ? 'pickup' : 'delivery';
+      const requestedBranchId = String(req.body?.branchId || '').trim();
+      const requestedZoneId = String(req.body?.deliveryZoneId || '').trim();
       const paymentMethod =
         req.body?.paymentMethod === 'vodafone_cash' ||
         req.body?.paymentMethod === 'instapay'
@@ -545,6 +870,18 @@ export function createApiRouter() {
         });
       }
 
+      const resolvedDelivery = await dbResolveOrderDeliverySelection({
+        orderType,
+        branchId: requestedBranchId,
+        deliveryZoneId: requestedZoneId,
+      });
+      if (!resolvedDelivery.ok) {
+        return res.status(400).json({
+          ok: false,
+          error: resolvedDelivery.error,
+        });
+      }
+
       const items = rawItems.map((it: any) => {
         const qty = Math.max(1, Math.min(99, Math.round(Number(it?.quantity || 1))));
         const price = Math.max(0, Number(it?.unitPrice || 0));
@@ -560,10 +897,7 @@ export function createApiRouter() {
       });
 
       const subtotal = items.reduce((sum: number, it: any) => sum + it.lineTotal, 0);
-      const deliveryFee =
-        orderType === 'delivery'
-          ? Math.max(0, Number(req.body?.deliveryFee || 0))
-          : 0;
+      const deliveryFee = resolvedDelivery.deliveryFee;
       const total = Math.round((subtotal + deliveryFee) * 100) / 100;
       const now = new Date().toISOString();
       const orderNumber = `ORD-${Date.now().toString().slice(-6)}`;
@@ -579,6 +913,10 @@ export function createApiRouter() {
         menuId: menuId || shortCode || 'menu',
         shortCode: shortCode || menuId || 'menu',
         restaurantName: restaurantName || 'Restaurant',
+        branchId: resolvedDelivery.branchId,
+        branchName: resolvedDelivery.branchName,
+        deliveryZoneId: resolvedDelivery.deliveryZoneId,
+        deliveryZoneName: resolvedDelivery.deliveryZoneName,
         customerName: customerName.slice(0, 120),
         customerPhone: customerPhone.slice(0, 40),
         customerAddress: customerAddress.slice(0, 300),
@@ -650,9 +988,9 @@ export function createApiRouter() {
   return router;
 }
 
-export function createBackendApp() {
+export function createBackendApp(boundEnv?: CloudflareEnv) {
   const app = express();
-  app.use('/api', createApiRouter());
+  app.use('/api', createApiRouter(boundEnv));
   return app;
 }
 

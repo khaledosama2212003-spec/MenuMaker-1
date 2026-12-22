@@ -3,7 +3,11 @@ import {
   dbListMenus,
   dbSetSiteSetting,
 } from './db.js';
-import { ensureD1Schema, isD1Configured } from './d1.js';
+import {
+  ensureD1Schema,
+  isD1Configured,
+  type CloudflareEnv,
+} from './d1.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const THIRTY_DAYS_MS = 30 * DAY_MS;
@@ -154,17 +158,17 @@ function buildInsertStatement(
   return `INSERT INTO ${quoteIdent(table)} (${colsSql}) VALUES (${valsSql});`;
 }
 
-export async function generateSqlBackup(): Promise<{
+export async function generateSqlBackup(env?: CloudflareEnv): Promise<{
   filename: string;
   sql: string;
   tables: string[];
   rowCount: number;
   dateStr: string;
 }> {
-  if (!isD1Configured()) {
+  if (!isD1Configured(env)) {
     throw new Error('Cloudflare D1 binding (DB) is not configured');
   }
-  const db = await ensureD1Schema();
+  const db = await ensureD1Schema(env);
   if (!db) {
     throw new Error('Cloudflare D1 binding (DB) unavailable');
   }
@@ -233,12 +237,15 @@ export async function generateSqlBackup(): Promise<{
   };
 }
 
-export async function restoreSqlBackup(sqlText: string): Promise<{
+export async function restoreSqlBackup(
+  sqlText: string,
+  env?: CloudflareEnv
+): Promise<{
   ok: boolean;
   statementsExecuted: number;
   tablesRestored: string[];
 }> {
-  if (!isD1Configured()) {
+  if (!isD1Configured(env)) {
     throw new Error('Cloudflare D1 binding (DB) is not configured');
   }
   if (!sqlText || typeof sqlText !== 'string') {
@@ -273,7 +280,7 @@ export async function restoreSqlBackup(sqlText: string): Promise<{
     );
   }
 
-  const db = await ensureD1Schema();
+  const db = await ensureD1Schema(env);
   if (!db) throw new Error('Cloudflare D1 binding (DB) unavailable');
 
   const executable = rawStatements.filter(

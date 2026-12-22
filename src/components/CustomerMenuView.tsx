@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Building2,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -10,6 +11,7 @@ import {
   Facebook,
   Globe,
   Instagram,
+  LocateFixed,
   MapPin,
   MessageCircle,
   Minus,
@@ -29,7 +31,9 @@ import {
   X,
 } from 'lucide-react';
 import {
+  BranchRecord,
   CustomerThemeId,
+  DeliveryZoneRecord,
   Language,
   MenuData,
   MenuItem,
@@ -69,10 +73,31 @@ import {
 } from '../utils/heroVideoStorage';
 import { useMenuPWA } from '../utils/menuPwa';
 import {
+  apiFetchPublicDeliveryOptions,
   apiSubmitOrder,
   apiTrackItemClick,
   apiTrackMenuView,
 } from '../utils/apiClient';
+
+function haversineDistanceKm(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const earthRadiusKm = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) *
+      Math.cos(toRad(lat2)) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return earthRadiusKm * c;
+}
 
 interface CartEntry {
   cartKey: string;
@@ -397,6 +422,15 @@ function ActiveCustomerMenuView({
     total: number;
   } | null>(null);
 
+  const [deliveryBranches, setDeliveryBranches] = useState<BranchRecord[]>([]);
+  const [deliveryZones, setDeliveryZones] = useState<DeliveryZoneRecord[]>([]);
+  const [deliveryOptionsLoading, setDeliveryOptionsLoading] = useState(false);
+  const [selectedBranchId, setSelectedBranchId] = useState('');
+  const [selectedZoneId, setSelectedZoneId] = useState('');
+  const [nearestDistanceKm, setNearestDistanceKm] = useState<number | null>(null);
+  const [geoStatusMsg, setGeoStatusMsg] = useState<string | null>(null);
+  const [geoLoading, setGeoLoading] = useState(false);
+
   const isPreviewMode =
     shortCode.startsWith('preview-') ||
     shortCode.startsWith('selective-live-') ||
@@ -434,6 +468,30 @@ function ActiveCustomerMenuView({
     viewTrackedKeyRef.current = analyticsMenuKey;
     void apiTrackMenuView(analyticsMenuKey);
   }, [isPreviewMode, analyticsMenuKey]);
+
+  useEffect(() => {
+    if (isPreviewMode) return;
+    let active = true;
+    setDeliveryOptionsLoading(true);
+    void apiFetchPublicDeliveryOptions()
+      .then((res) => {
+        if (!active) return;
+        setDeliveryBranches(res.branches);
+        setDeliveryZones(res.zones);
+        setSelectedBranchId((prev) =>
+          prev && res.branches.some((b) => b.id === prev) ? prev : ''
+        );
+        setSelectedZoneId((prev) =>
+          prev && res.zones.some((z) => z.id === prev) ? prev : ''
+        );
+      })
+      .finally(() => {
+        if (active) setDeliveryOptionsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isPreviewMode, cartDrawerOpen]);
 
   const handleDishCardClick = (item: MenuItem) => {
     if (!isPreviewMode && analyticsMenuKey) {
@@ -490,16 +548,99 @@ function ActiveCustomerMenuView({
       .filter((c) => c.itemId === itemId)
       .reduce((sum, c) => sum + c.quantity, 0);
 
+  const selectedBranch = useMemo(
+    () => deliveryBranches.find((b) => b.id === selectedBranchId) || null,
+    [deliveryBranches, selectedBranchId]
+  );
+
+  const branchActiveZones = useMemo(
+    () => deliveryZones.filter((z) => z.branchId === selectedBranchId),
+    [deliveryZones, selectedBranchId]
+  );
+
+  const selectedZone = useMemo(
+    () => branchActiveZones.find((z) => z.id === selectedZoneId) || null,
+    [branchActiveZones, selectedZoneId]
+  );
+
+  const handleLocateNearestBranch = () => {
+    setGeoStatusMsg(null);
+    const branchesWithCoords = deliveryBranches.filter(
+      (b) =>
+        typeof b.latitude === 'number' &&
+        Number.isFinite(b.latitude) &&
+        typeof b.longitude === 'number' &&
+        Number.isFinite(b.longitude)
+    );
+    if (branchesWithCoords.length === 0) {
+      setGeoStatusMsg(
+        isRtl
+          ? 'لم يتم تحديد إحداثيات الفروع حالياً، يمكنك اختيار الفرع يدوياً'
+          : 'Branch coordinates are not configured yet; please select manually'
+      );
+      return;
+    }
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGeoStatusMsg(
+        isRtl
+          ? 'المتصفح لا يدعم تحديد الموقع، يمكنك اختيار الفرع يدوياً'
+          : 'Geolocation is not supported; please select a branch manually'
+      );
+      return;
+    }
+
+    setGeoLoading(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const userLat = pos.coords.latitude;
+        const userLng = pos.coords.longitude;
+        let closest: BranchRecord | null = null;
+        let minKm = Infinity;
+        for (const b of branchesWithCoords) {
+          const dist = haversineDistanceKm(
+            userLat,
+            userLng,
+            b.latitude as number,
+            b.longitude as number
+          );
+          if (dist < minKm) {
+            minKm = dist;
+            closest = b;
+          }
+        }
+        if (closest) {
+          if (closest.id !== selectedBranchId) {
+            setSelectedZoneId('');
+          }
+          setSelectedBranchId(closest.id);
+          setNearestDistanceKm(minKm);
+          setCheckoutError(null);
+        }
+        setGeoLoading(false);
+      },
+      () => {
+        setGeoLoading(false);
+        setNearestDistanceKm(null);
+        setGeoStatusMsg(
+          isRtl
+            ? 'تعذر الوصول لموقعك أو تم رفض الإذن — يمكنك اختيار الفرع والمنطقة يدوياً'
+            : 'Location permission denied or unavailable — please choose branch manually'
+        );
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+    );
+  };
+
   const cartSummary = useMemo(() => {
     const count = cart.reduce((sum, c) => sum + c.quantity, 0);
     const subtotal = cart.reduce((sum, c) => sum + c.price * c.quantity, 0);
     const deliveryFee =
-      orderType === 'delivery' && menu.deliveryFee && menu.deliveryFee > 0
-        ? Number(menu.deliveryFee)
+      orderType === 'delivery' && selectedZone
+        ? Number(selectedZone.deliveryFee) || 0
         : 0;
     const total = subtotal + deliveryFee;
     return { count, subtotal, deliveryFee, total };
-  }, [cart, orderType, menu.deliveryFee]);
+  }, [cart, orderType, selectedZone]);
 
   useEffect(() => {
     if (!highlightedPart || !rootPreviewRef.current) return;
@@ -2597,13 +2738,31 @@ function ActiveCustomerMenuView({
                     );
                     return;
                   }
-                  if (orderType === 'delivery' && !cleanAddress) {
-                    setCheckoutError(
-                      isRtl
-                        ? 'من فضلك اكتب العنوان بالتفصيل للتوصيل'
-                        : 'Please enter your delivery address'
-                    );
-                    return;
+                  if (orderType === 'delivery') {
+                    if (!selectedBranchId || !selectedBranch) {
+                      setCheckoutError(
+                        isRtl
+                          ? 'من فضلك اختر الفرع أولاً'
+                          : 'Please select a branch first'
+                      );
+                      return;
+                    }
+                    if (!selectedZoneId || !selectedZone) {
+                      setCheckoutError(
+                        isRtl
+                          ? 'من فضلك اختر منطقة التوصيل'
+                          : 'Please select a delivery zone'
+                      );
+                      return;
+                    }
+                    if (!cleanAddress) {
+                      setCheckoutError(
+                        isRtl
+                          ? 'من فضلك اكتب العنوان بالتفصيل للتوصيل'
+                          : 'Please enter your delivery address'
+                      );
+                      return;
+                    }
                   }
 
                   setCheckoutError(null);
@@ -2631,31 +2790,53 @@ function ActiveCustomerMenuView({
                       })
                       .join('\n');
 
-                    const messageParts = [
-                      `🍽️ *طلب جديد من منيو ${restaurantName}*`,
-                      `━━━━━━━━━━━━━━`,
-                      `👤 *الاسم:* ${cleanName}`,
-                      `📱 *الموبايل:* ${cleanPhone}`,
-                      `🚚 *نوع الطلب:* ${typeLine}`,
-                      ...(orderType === 'delivery'
-                        ? [`📍 *العنوان:* ${cleanAddress}`]
-                        : []),
-                      `💳 *طريقة الدفع:* ${payLine}`,
-                      `━━━━━━━━━━━━━━`,
-                      `🛒 *الأصناف:*`,
-                      itemsLines,
-                      `━━━━━━━━━━━━━━`,
-                      `💵 *المجموع:* ${cartSummary.subtotal} جنيه`,
-                      ...(cartSummary.deliveryFee > 0
-                        ? [`🛵 *التوصيل:* ${cartSummary.deliveryFee} جنيه`]
-                        : []),
-                      `✅ *الإجمالي الكلي:* ${cartSummary.total} جنيه`,
-                      ...(orderNotes.trim()
-                        ? [`📝 *ملاحظات:* ${orderNotes.trim()}`]
-                        : []),
-                    ];
+                    const buildWhatsAppMessage = (
+                      orderIdValue: string | null,
+                      feeValue: number,
+                      totalValue: number,
+                      branchLabel: string,
+                      zoneLabel: string
+                    ) => {
+                      const parts = [
+                        ...(orderIdValue
+                          ? [`🔢 *رقم الطلب:* #${orderIdValue.slice(0, 12)}`]
+                          : []),
+                        `🍽️ *طلب جديد من منيو ${restaurantName}*`,
+                        `━━━━━━━━━━━━━━`,
+                        `👤 *الاسم:* ${cleanName}`,
+                        `📱 *الموبايل:* ${cleanPhone}`,
+                        `🚚 *نوع الطلب:* ${typeLine}`,
+                        ...(branchLabel ? [`🏪 *الفرع:* ${branchLabel}`] : []),
+                        ...(zoneLabel ? [`🗺️ *منطقة التوصيل:* ${zoneLabel}`] : []),
+                        ...(orderType === 'delivery'
+                          ? [`📍 *العنوان:* ${cleanAddress}`]
+                          : []),
+                        `💳 *طريقة الدفع:* ${payLine}`,
+                        `━━━━━━━━━━━━━━`,
+                        `🛒 *الأصناف:*`,
+                        itemsLines,
+                        `━━━━━━━━━━━━━━`,
+                        `💵 *المجموع:* ${cartSummary.subtotal} جنيه`,
+                        ...(orderType === 'delivery'
+                          ? [`🛵 *التوصيل:* ${feeValue} جنيه`]
+                          : []),
+                        `✅ *الإجمالي الكلي:* ${totalValue} جنيه`,
+                        ...(orderNotes.trim()
+                          ? [`📝 *ملاحظات:* ${orderNotes.trim()}`]
+                          : []),
+                      ];
+                      return parts.join('\n');
+                    };
 
-                    const draftMsg = messageParts.join('\n');
+                    const branchTitle = selectedBranch?.name || '';
+                    const zoneTitle = selectedZone?.name || '';
+                    const draftMsg = buildWhatsAppMessage(
+                      null,
+                      cartSummary.deliveryFee,
+                      cartSummary.total,
+                      branchTitle,
+                      zoneTitle
+                    );
                     const draftWaUrl = waDigits
                       ? `https://wa.me/${waDigits}?text=${encodeURIComponent(
                           draftMsg
@@ -2666,13 +2847,15 @@ function ActiveCustomerMenuView({
                       menuId: menu.id || shortCode,
                       shortCode: menu.shortCode || shortCode,
                       restaurantName,
+                      branchId: selectedBranchId || undefined,
+                      deliveryZoneId:
+                        orderType === 'delivery' ? selectedZoneId : undefined,
                       customerName: cleanName,
                       customerPhone: cleanPhone,
                       customerAddress: orderType === 'delivery' ? cleanAddress : '',
                       orderType,
                       paymentMethod,
                       notes: orderNotes.trim(),
-                      deliveryFee: cartSummary.deliveryFee,
                       whatsappUrl: draftWaUrl,
                       items: cart.map((it) => ({
                         itemId: it.itemId,
@@ -2684,12 +2867,34 @@ function ActiveCustomerMenuView({
                       })),
                     });
 
+                    if (!savedRes.ok) {
+                      setCheckoutError(
+                        savedRes.error ||
+                          (isRtl
+                            ? 'تعذر حفظ الطلب، يرجى مراجعة البيانات والمحاولة مرة أخرى'
+                            : 'Failed to submit order, please review your selection')
+                      );
+                      return;
+                    }
+
                     const finalOrderId =
                       savedRes.order?.id || `ORD-${Date.now().toString(36).toUpperCase()}`;
-                    const finalWaMsg = `🔢 *رقم الطلب:* #${finalOrderId.slice(
-                      0,
-                      12
-                    )}\n${draftMsg}`;
+                    const authoritativeFee =
+                      savedRes.order?.deliveryFee ?? cartSummary.deliveryFee;
+                    const authoritativeTotal =
+                      savedRes.order?.total ?? cartSummary.total;
+                    const authoritativeBranch =
+                      savedRes.order?.branchName || branchTitle;
+                    const authoritativeZone =
+                      savedRes.order?.deliveryZoneName || zoneTitle;
+
+                    const finalWaMsg = buildWhatsAppMessage(
+                      finalOrderId,
+                      authoritativeFee,
+                      authoritativeTotal,
+                      authoritativeBranch,
+                      authoritativeZone
+                    );
                     const finalWaUrl = waDigits
                       ? `https://wa.me/${waDigits}?text=${encodeURIComponent(
                           finalWaMsg
@@ -2705,7 +2910,7 @@ function ActiveCustomerMenuView({
                     setSubmittedOrderInfo({
                       orderId: finalOrderId,
                       whatsappUrl: finalWaUrl,
-                      total: cartSummary.total,
+                      total: authoritativeTotal,
                     });
 
                     if (finalWaUrl && finalWaUrl !== '#') {
@@ -2834,6 +3039,192 @@ function ActiveCustomerMenuView({
                   </div>
 
                   {orderType === 'delivery' && (
+                    <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3.5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-slate-800 inline-flex items-center gap-1.5">
+                          <Building2 className="w-3.5 h-3.5 text-slate-700" />
+                          <span>
+                            {isRtl
+                              ? 'الفرع ومنطقة التوصيل *'
+                              : 'Branch & Delivery Zone *'}
+                          </span>
+                        </span>
+
+                        {deliveryBranches.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={geoLoading}
+                            onClick={handleLocateNearestBranch}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-[11px] font-bold cursor-pointer"
+                          >
+                            <LocateFixed
+                              className={`w-3.5 h-3.5 ${
+                                geoLoading ? 'animate-spin' : ''
+                              }`}
+                            />
+                            <span>
+                              {geoLoading
+                                ? isRtl
+                                  ? 'جاري التحديد...'
+                                  : 'Locating...'
+                                : isRtl
+                                ? 'حدد أقرب فرع ليا'
+                                : 'Find nearest branch'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+
+                      {deliveryOptionsLoading ? (
+                        <p className="text-xs font-semibold text-slate-500">
+                          {isRtl
+                            ? 'جاري تحميل الفروع ومناطق التوصيل...'
+                            : 'Loading branches & delivery zones...'}
+                        </p>
+                      ) : deliveryBranches.length === 0 ||
+                        deliveryZones.length === 0 ? (
+                        <p className="text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2.5">
+                          {isRtl
+                            ? 'لا توجد فروع أو مناطق توصيل مفعلة حالياً للتوصيل. يمكنك اختيار «استلام من المطعم» أو التواصل مع المطعم.'
+                            : 'No active branches or delivery zones are configured right now. You can switch to Pickup.'}
+                        </p>
+                      ) : (
+                        <>
+                          {nearestDistanceKm !== null && selectedBranch && (
+                            <p className="text-[11px] font-extrabold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                              {isRtl
+                                ? `تم اختيار أقرب فرع لك: ${selectedBranch.name} (على بُعد ${nearestDistanceKm.toFixed(1)} كم تقريباً)`
+                                : `Nearest branch selected: ${selectedBranch.name} (~${nearestDistanceKm.toFixed(1)} km away)`}
+                            </p>
+                          )}
+
+                          {geoStatusMsg && (
+                            <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                              {geoStatusMsg}
+                            </p>
+                          )}
+
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                              {isRtl ? 'اختر الفرع *' : 'Select Branch *'}
+                            </label>
+                            <select
+                              value={selectedBranchId}
+                              onChange={(e) => {
+                                const nextId = e.target.value;
+                                setSelectedBranchId(nextId);
+                                setSelectedZoneId('');
+                                setNearestDistanceKm(null);
+                                setCheckoutError(null);
+                              }}
+                              className="w-full h-10 px-3 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                            >
+                              <option value="">
+                                {isRtl
+                                  ? '-- اختر الفرع أولاً --'
+                                  : '-- Select a branch first --'}
+                              </option>
+                              {deliveryBranches.map((b) => (
+                                <option key={b.id} value={b.id}>
+                                  {b.name}
+                                  {b.address ? ` — ${b.address}` : ''}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {selectedBranchId && (
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                {isRtl
+                                  ? 'اختر منطقة التوصيل *'
+                                  : 'Select Delivery Zone *'}
+                              </label>
+                              {branchActiveZones.length === 0 ? (
+                                <p className="text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                                  {isRtl
+                                    ? 'لا توجد مناطق توصيل مفعلة لهذا الفرع حالياً، يرجى اختيار فرع آخر.'
+                                    : 'No active delivery zones for this branch; please select another branch.'}
+                                </p>
+                              ) : (
+                                <select
+                                  value={selectedZoneId}
+                                  onChange={(e) => {
+                                    setSelectedZoneId(e.target.value);
+                                    setCheckoutError(null);
+                                  }}
+                                  className="w-full h-10 px-3 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                                >
+                                  <option value="">
+                                    {isRtl
+                                      ? '-- اختر منطقة التوصيل --'
+                                      : '-- Select delivery zone --'}
+                                  </option>
+                                  {branchActiveZones.map((z) => (
+                                    <option key={z.id} value={z.id}>
+                                      {z.name} — {z.deliveryFee}{' '}
+                                      {labels.currency} (
+                                      {isRtl
+                                        ? `${z.estimatedMinutes} دقيقة`
+                                        : `${z.estimatedMinutes} min`}
+                                      )
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </div>
+                          )}
+
+                          {selectedZone && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-slate-700 bg-white border border-slate-200 rounded-xl px-3 py-2">
+                              <span>
+                                {isRtl ? 'رسوم التوصيل:' : 'Delivery fee:'}{' '}
+                                <strong className="text-emerald-700">
+                                  {selectedZone.deliveryFee} {labels.currency}
+                                </strong>
+                              </span>
+                              <span>
+                                {isRtl ? 'الوقت المتوقع:' : 'ETA:'}{' '}
+                                <strong>
+                                  {selectedZone.estimatedMinutes}{' '}
+                                  {isRtl ? 'دقيقة' : 'min'}
+                                </strong>
+                              </span>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {orderType === 'pickup' && deliveryBranches.length > 0 && (
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        {isRtl
+                          ? 'فرع الاستلام (اختياري)'
+                          : 'Pickup Branch (optional)'}
+                      </label>
+                      <select
+                        value={selectedBranchId}
+                        onChange={(e) => {
+                          setSelectedBranchId(e.target.value);
+                          setSelectedZoneId('');
+                        }}
+                        className="w-full h-10 px-3 rounded-xl border border-slate-300 bg-slate-50 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
+                      >
+                        <option value="">
+                          {isRtl ? '-- أي فرع --' : '-- Any branch --'}
+                        </option>
+                        {deliveryBranches.map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {b.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {orderType === 'delivery' && (
                     <div>
                       <label className="block text-xs font-bold text-slate-700 mb-1">
                         {isRtl ? 'العنوان بالتفصيل *' : 'Delivery Address *'}
@@ -2907,11 +3298,15 @@ function ActiveCustomerMenuView({
                       {cartSummary.subtotal} {labels.currency}
                     </span>
                   </div>
-                  {cartSummary.deliveryFee > 0 && (
+                  {orderType === 'delivery' && (
                     <div className="flex items-center justify-between text-slate-600 font-bold">
                       <span>{labels.deliveryFee}</span>
                       <span className="tabular-nums">
-                        {cartSummary.deliveryFee} {labels.currency}
+                        {selectedZone
+                          ? `${cartSummary.deliveryFee} ${labels.currency}`
+                          : isRtl
+                          ? 'يُحدد باختيار المنطقة'
+                          : 'Select zone'}
                       </span>
                     </div>
                   )}

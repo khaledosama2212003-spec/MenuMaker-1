@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Banknote,
+  Building2,
   Check,
   CheckCircle2,
   ClipboardList,
@@ -12,6 +13,7 @@ import {
   LogOut,
   MapPin,
   MessageCircle,
+  Navigation,
   Package,
   Palette,
   Pencil,
@@ -65,6 +67,7 @@ import { buildSocialWhatsAppUrl } from '../utils/phone';
 import { LanguageSwitch } from './LanguageSwitch';
 import { CustomerMenuView } from './CustomerMenuView';
 import { SelectivePartColorsEditor } from './SelectivePartColorsEditor';
+import { AdminBranchesZonesPanel } from './AdminBranchesZonesPanel';
 
 interface ClientDashboardProps {
   clients: MenuData[];
@@ -102,7 +105,7 @@ interface ClientDashboardProps {
   onLockOwner: () => void;
 }
 
-type DashboardTab = 'clients' | 'orders' | 'themes';
+type DashboardTab = 'clients' | 'branches' | 'zones' | 'orders' | 'themes';
 
 const ORDER_STATUS_META: Record<
   OrderStatus,
@@ -534,6 +537,30 @@ export function ClientDashboard({
                 {kpiStats.newOrdersCount}
               </span>
             )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('branches')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              activeTab === 'branches'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Building2 className="w-3.5 h-3.5 text-slate-700 shrink-0" />
+            <span>{isRtl ? 'الفروع' : 'Branches'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('zones')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              activeTab === 'zones'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Navigation className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <span>{isRtl ? 'مناطق التوصيل' : 'Delivery Zones'}</span>
           </button>
           <button
             type="button"
@@ -1802,6 +1829,22 @@ export function ClientDashboard({
                             <span>{typeLabel}</span>
                           </p>
                           <p className="font-bold text-slate-700">{payLabel}</p>
+                          {(order.branchName || order.deliveryZoneName) && (
+                            <p className="text-slate-700 font-bold pt-0.5">
+                              {order.branchName && (
+                                <span>
+                                  {isRtl ? 'الفرع:' : 'Branch:'} {order.branchName}
+                                </span>
+                              )}
+                              {order.branchName && order.deliveryZoneName && ' • '}
+                              {order.deliveryZoneName && (
+                                <span>
+                                  {isRtl ? 'المنطقة:' : 'Zone:'}{' '}
+                                  {order.deliveryZoneName}
+                                </span>
+                              )}
+                            </p>
+                          )}
                           {order.orderType === 'delivery' && order.customerAddress && (
                             <p className="text-slate-600 inline-flex items-start gap-1 pt-0.5">
                               <MapPin className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
@@ -1862,6 +1905,20 @@ export function ClientDashboard({
             )}
           </div>
         )}
+
+        {/* TAB: BRANCHES */}
+        {activeTab === 'branches' && (
+          <AdminBranchesZonesPanel mode="branches" lang={lang} />
+        )}
+
+        {/* TAB: DELIVERY ZONES */}
+        {activeTab === 'zones' && (
+          <AdminBranchesZonesPanel
+            mode="zones"
+            lang={lang}
+            onSwitchToBranches={() => setActiveTab('branches')}
+          />
+        )}
       </div>
 
       {/* Printable Order Receipt Modal */}
@@ -1901,6 +1958,18 @@ export function ClientDashboard({
                 <strong>{isRtl ? 'الموبايل:' : 'Phone:'}</strong>{' '}
                 <span dir="ltr">{printingOrder.customerPhone}</span>
               </p>
+              {printingOrder.branchName && (
+                <p>
+                  <strong>{isRtl ? 'الفرع:' : 'Branch:'}</strong>{' '}
+                  {printingOrder.branchName}
+                </p>
+              )}
+              {printingOrder.deliveryZoneName && (
+                <p>
+                  <strong>{isRtl ? 'منطقة التوصيل:' : 'Zone:'}</strong>{' '}
+                  {printingOrder.deliveryZoneName}
+                </p>
+              )}
               {printingOrder.orderType === 'delivery' && printingOrder.customerAddress && (
                 <p>
                   <strong>{isRtl ? 'العنوان:' : 'Address:'}</strong>{' '}
@@ -1928,6 +1997,15 @@ export function ClientDashboard({
                 </div>
               ))}
             </div>
+
+            {printingOrder.deliveryFee > 0 && (
+              <div className="flex items-center justify-between text-xs font-bold text-slate-600">
+                <span>{isRtl ? 'رسوم التوصيل' : 'Delivery Fee'}</span>
+                <span className="tabular-nums">
+                  {printingOrder.deliveryFee} {isRtl ? 'جنيه' : 'EGP'}
+                </span>
+              </div>
+            )}
 
             <div className="flex items-center justify-between text-sm font-extrabold text-slate-900">
               <span>{isRtl ? 'الإجمالي الكلي' : 'Grand Total'}</span>

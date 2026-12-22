@@ -59,6 +59,8 @@ const EXTENSION_TO_MIME = new Map<string, string>([
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
 export const MAX_VIDEO_BYTES = 25 * 1024 * 1024; // 25 MB
 
+import { getCloudflareEnv } from './d1.js';
+
 const R2_NOT_CONFIGURED_ERROR =
   'Cloudflare R2 binding (BUCKET) is not configured. Bind your R2 bucket as BUCKET in Cloudflare Pages/Workers settings.';
 
@@ -83,6 +85,8 @@ export function setR2Bucket(bucket: R2Bucket | null): void {
 export function getR2Bucket(env?: { BUCKET?: R2Bucket }): R2Bucket | null {
   if (env?.BUCKET) return env.BUCKET;
   if (activeR2Bucket) return activeR2Bucket;
+  const cfEnv = getCloudflareEnv();
+  if (cfEnv?.BUCKET) return cfEnv.BUCKET as R2Bucket;
   return getGlobalR2Bucket();
 }
 
@@ -163,14 +167,15 @@ export function parseMediaKey(key: string): { folder: MediaFolder; filename: str
 export async function putMediaObject(
   key: string,
   bytes: Uint8Array,
-  contentType: string
+  contentType: string,
+  env?: { BUCKET?: R2Bucket }
 ): Promise<{ storage: 'r2'; key: string }> {
   const parsed = parseMediaKey(key);
   if (!parsed) {
     throw new Error('Invalid media key');
   }
   const normalizedKey = `${parsed.folder}/${parsed.filename}`;
-  const bucket = getR2Bucket();
+  const bucket = getR2Bucket(env);
   if (!bucket) {
     throw new Error(R2_NOT_CONFIGURED_ERROR);
   }
@@ -185,7 +190,8 @@ export async function putMediaObject(
 
 export async function getMediaObject(
   folderRaw: string,
-  filenameRaw: string
+  filenameRaw: string,
+  env?: { BUCKET?: R2Bucket }
 ): Promise<{ bytes: Buffer; contentType: string } | null> {
   if (!isValidMediaFolder(folderRaw)) return null;
   const filename = sanitizeMediaFilename(filenameRaw);
@@ -194,7 +200,7 @@ export async function getMediaObject(
   const ext = filename.split('.').pop()?.toLowerCase() || '';
   const fallbackMime = EXTENSION_TO_MIME.get(ext) || 'application/octet-stream';
 
-  const bucket = getR2Bucket();
+  const bucket = getR2Bucket(env);
   if (!bucket) {
     throw new Error(R2_NOT_CONFIGURED_ERROR);
   }
@@ -207,11 +213,14 @@ export async function getMediaObject(
   };
 }
 
-export async function deleteMediaObject(key: string): Promise<boolean> {
+export async function deleteMediaObject(
+  key: string,
+  env?: { BUCKET?: R2Bucket }
+): Promise<boolean> {
   const parsed = parseMediaKey(key);
   if (!parsed) return false;
   const normalizedKey = `${parsed.folder}/${parsed.filename}`;
-  const bucket = getR2Bucket();
+  const bucket = getR2Bucket(env);
   if (!bucket) {
     throw new Error(R2_NOT_CONFIGURED_ERROR);
   }

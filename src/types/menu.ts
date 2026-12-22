@@ -224,12 +224,43 @@ export interface OrderItemRecord {
   lineTotal: number;
 }
 
+export interface BranchRecord {
+  id: string;
+  name: string;
+  address: string;
+  phone: string;
+  latitude: number | null;
+  longitude: number | null;
+  isActive: boolean;
+  sortOrder: number;
+  zonesCount?: number;
+  ordersCount?: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface DeliveryZoneRecord {
+  id: string;
+  branchId: string;
+  name: string;
+  deliveryFee: number;
+  estimatedMinutes: number;
+  isActive: boolean;
+  sortOrder: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface MenuOrder {
   id: string;
   orderNumber: string;
   menuId: string;
   shortCode: string;
   restaurantName: string;
+  branchId?: string;
+  branchName?: string;
+  deliveryZoneId?: string;
+  deliveryZoneName?: string;
   customerName: string;
   customerPhone: string;
   customerAddress: string;

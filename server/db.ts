@@ -1,26 +1,40 @@
 import {
   d1CountUsers,
+  d1CreateBranch,
+  d1CreateDeliveryZone,
   d1CreateOrder,
+  d1DeleteBranch,
+  d1DeleteDeliveryZone,
   d1DeleteImage,
   d1GetAdminCredential,
   d1GetAllTemplateSettings,
   d1GetMenuByShortCode,
   d1GetOwnerAdmin,
+  d1GetPublicDeliveryOptions,
   d1GetSetting,
+  d1ListBranches,
+  d1ListDeliveryZones,
   d1ListMenus,
   d1ListOrders,
   d1PermanentDeleteMenu,
+  d1ResolveOrderDeliverySelection,
   d1RestoreMenu,
   d1SaveTemplateSettings,
   d1SetAdminCredential,
   d1SetSetting,
+  d1ToggleBranch,
+  d1ToggleDeliveryZone,
   d1TrashMenus,
+  d1UpdateBranch,
+  d1UpdateDeliveryZone,
   d1UpdateMenuStatus,
   d1UpdateOrderStatus,
   d1UpsertMenu,
   d1UpsertOwnerAdmin,
   ensureD1Schema,
   isD1Configured,
+  setCloudflareEnv,
+  type CloudflareEnv,
 } from './d1.js';
 import { deleteMediaObject, isR2Configured } from './r2.js';
 
@@ -29,8 +43,11 @@ export type ServerMenuStatus = 'active' | 'paused' | 'closed';
 const D1_NOT_CONFIGURED_ERROR =
   'Cloudflare D1 binding (DB) is not configured. Bind your D1 database as DB in Cloudflare Pages/Workers settings.';
 
-function requireD1Configured(): void {
-  if (!isD1Configured()) {
+function requireD1Configured(env?: CloudflareEnv): void {
+  if (env) {
+    setCloudflareEnv(env);
+  }
+  if (!isD1Configured(env)) {
     throw new Error(D1_NOT_CONFIGURED_ERROR);
   }
 }
@@ -46,12 +63,12 @@ export function resolveServerMenuStatus(menu: any): ServerMenuStatus {
   return menu?.isActive === false ? 'closed' : 'active';
 }
 
-export async function ensureMigrated(): Promise<{
+export async function ensureMigrated(env?: CloudflareEnv): Promise<{
   mode: 'd1';
   connected: boolean;
 }> {
-  requireD1Configured();
-  await ensureD1Schema();
+  requireD1Configured(env);
+  await ensureD1Schema(env);
   return { mode: 'd1', connected: true };
 }
 
@@ -143,13 +160,16 @@ export function extractImagesFromMenu(menu: any): Array<{
   return list;
 }
 
-export async function dbGetHealth() {
-  if (!isD1Configured()) {
+export async function dbGetHealth(env?: CloudflareEnv) {
+  if (env) {
+    setCloudflareEnv(env);
+  }
+  if (!isD1Configured(env)) {
     return {
       ok: false,
       dbMode: 'd1' as const,
       d1Configured: false,
-      r2Configured: isR2Configured(),
+      r2Configured: isR2Configured(env as { BUCKET?: any }),
       error: D1_NOT_CONFIGURED_ERROR,
     };
   }
@@ -157,7 +177,7 @@ export async function dbGetHealth() {
   let connected = true;
   let error: string | undefined;
   try {
-    const db = await ensureD1Schema();
+    const db = await ensureD1Schema(env);
     await db?.prepare('SELECT 1 AS ok').first();
   } catch (err: any) {
     connected = false;
@@ -167,7 +187,7 @@ export async function dbGetHealth() {
     ok: connected,
     dbMode: 'd1' as const,
     d1Configured: true,
-    r2Configured: isR2Configured(),
+    r2Configured: isR2Configured(env as { BUCKET?: any }),
     error,
   };
 }
@@ -272,16 +292,20 @@ export async function dbSetSiteSetting(
   await d1SetSetting(key, value);
 }
 
-export async function dbGetAdminCredential(key: string): Promise<string | null> {
-  requireD1Configured();
+export async function dbGetAdminCredential(
+  key: string,
+  env?: CloudflareEnv
+): Promise<string | null> {
+  requireD1Configured(env);
   return d1GetAdminCredential(key);
 }
 
 export async function dbSetAdminCredential(
   key: string,
-  value: string
+  value: string,
+  env?: CloudflareEnv
 ): Promise<void> {
-  requireD1Configured();
+  requireD1Configured(env);
   await d1SetAdminCredential(key, value);
 }
 
@@ -410,22 +434,27 @@ export interface ServerAdminRecord {
   passwordHash: string;
 }
 
-export async function dbGetOwnerAdmin(): Promise<ServerAdminRecord | null> {
-  requireD1Configured();
+export async function dbGetOwnerAdmin(
+  env?: CloudflareEnv
+): Promise<ServerAdminRecord | null> {
+  requireD1Configured(env);
   return d1GetOwnerAdmin();
 }
 
-export async function dbCountUsers(): Promise<number> {
-  requireD1Configured();
+export async function dbCountUsers(env?: CloudflareEnv): Promise<number> {
+  requireD1Configured(env);
   return d1CountUsers();
 }
 
-export async function dbUpsertOwnerAdmin(params: {
-  email: string;
-  name?: string;
-  passwordHash: string;
-}): Promise<void> {
-  requireD1Configured();
+export async function dbUpsertOwnerAdmin(
+  params: {
+    email: string;
+    name?: string;
+    passwordHash: string;
+  },
+  env?: CloudflareEnv
+): Promise<void> {
+  requireD1Configured(env);
   const email = params.email.trim().toLowerCase();
   const name = (params.name || 'Admin').trim() || 'Admin';
   if (!email) return;
@@ -460,6 +489,10 @@ export interface ServerOrderRecord {
   menuId: string;
   shortCode: string;
   restaurantName: string;
+  branchId?: string;
+  branchName?: string;
+  deliveryZoneId?: string;
+  deliveryZoneName?: string;
   customerName: string;
   customerPhone: string;
   customerAddress: string;
@@ -495,3 +528,74 @@ export async function dbUpdateOrderStatus(
   requireD1Configured();
   return d1UpdateOrderStatus(orderId, status);
 }
+
+export async function dbGetPublicDeliveryOptions() {
+  requireD1Configured();
+  return d1GetPublicDeliveryOptions();
+}
+
+export async function dbListBranches() {
+  requireD1Configured();
+  return d1ListBranches();
+}
+
+export async function dbCreateBranch(input: Parameters<typeof d1CreateBranch>[0]) {
+  requireD1Configured();
+  return d1CreateBranch(input);
+}
+
+export async function dbUpdateBranch(
+  id: string,
+  input: Parameters<typeof d1UpdateBranch>[1]
+) {
+  requireD1Configured();
+  return d1UpdateBranch(id, input);
+}
+
+export async function dbToggleBranch(id: string, isActive?: boolean) {
+  requireD1Configured();
+  return d1ToggleBranch(id, isActive);
+}
+
+export async function dbDeleteBranch(id: string) {
+  requireD1Configured();
+  return d1DeleteBranch(id);
+}
+
+export async function dbListDeliveryZones(branchId?: string) {
+  requireD1Configured();
+  return d1ListDeliveryZones(branchId);
+}
+
+export async function dbCreateDeliveryZone(
+  input: Parameters<typeof d1CreateDeliveryZone>[0]
+) {
+  requireD1Configured();
+  return d1CreateDeliveryZone(input);
+}
+
+export async function dbUpdateDeliveryZone(
+  id: string,
+  input: Parameters<typeof d1UpdateDeliveryZone>[1]
+) {
+  requireD1Configured();
+  return d1UpdateDeliveryZone(id, input);
+}
+
+export async function dbToggleDeliveryZone(id: string, isActive?: boolean) {
+  requireD1Configured();
+  return d1ToggleDeliveryZone(id, isActive);
+}
+
+export async function dbDeleteDeliveryZone(id: string) {
+  requireD1Configured();
+  return d1DeleteDeliveryZone(id);
+}
+
+export async function dbResolveOrderDeliverySelection(
+  params: Parameters<typeof d1ResolveOrderDeliverySelection>[0]
+) {
+  requireD1Configured();
+  return d1ResolveOrderDeliverySelection(params);
+}
+

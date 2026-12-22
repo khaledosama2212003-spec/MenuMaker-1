@@ -5,6 +5,19 @@
 //   - env.ADMIN_EMAIL / env.ADMIN_PASSWORD (auto-seeds admin if missing & syncs on env change)
 //   - env.SESSION_SECRET (optional; falls back to secret stored in D1 `admin_credentials`)
 
+import {
+  getD1Database,
+  setCloudflareEnv,
+  setD1Database,
+  type CloudflareEnv as ServerCloudflareEnv,
+  type D1Database as ServerD1Database,
+} from '../../server/d1';
+import {
+  getR2Bucket,
+  setR2Bucket,
+  type R2Bucket as ServerR2Bucket,
+} from '../../server/r2';
+
 interface D1Meta {
   changes?: number;
   last_row_id?: number;
@@ -230,9 +243,11 @@ const D1_SCHEMA_STATEMENTS = [
   )`,
   `CREATE TABLE IF NOT EXISTS branches (
     id TEXT PRIMARY KEY,
-    menu_id TEXT NOT NULL,
+    menu_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
     name_ar TEXT DEFAULT '',
     name_en TEXT DEFAULT '',
+    address TEXT DEFAULT '',
     address_ar TEXT DEFAULT '',
     address_en TEXT DEFAULT '',
     phone TEXT DEFAULT '',
@@ -241,7 +256,24 @@ const D1_SCHEMA_STATEMENTS = [
     google_maps_url TEXT DEFAULT '',
     google_maps_embed_url TEXT DEFAULT '',
     google_reviews_url TEXT DEFAULT '',
-    sort_order INTEGER DEFAULT 0
+    latitude REAL,
+    longitude REAL,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE TABLE IF NOT EXISTS delivery_zones (
+    id TEXT PRIMARY KEY,
+    branch_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    delivery_fee REAL NOT NULL DEFAULT 0,
+    estimated_minutes INTEGER NOT NULL DEFAULT 30,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (branch_id) REFERENCES branches(id) ON DELETE RESTRICT
   )`,
   `CREATE TABLE IF NOT EXISTS social_links (
     menu_id TEXT PRIMARY KEY,
@@ -300,6 +332,10 @@ const D1_SCHEMA_STATEMENTS = [
     menu_id TEXT NOT NULL,
     short_code TEXT NOT NULL DEFAULT '',
     restaurant_name TEXT NOT NULL DEFAULT '',
+    branch_id TEXT DEFAULT '',
+    branch_name TEXT DEFAULT '',
+    delivery_zone_id TEXT DEFAULT '',
+    delivery_zone_name TEXT DEFAULT '',
     customer_name TEXT NOT NULL,
     customer_phone TEXT NOT NULL,
     customer_address TEXT DEFAULT '',
@@ -349,9 +385,14 @@ const D1_INDEX_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_menu_items_category_id ON menu_items(category_id)`,
   `CREATE INDEX IF NOT EXISTS idx_menu_items_available ON menu_items(is_available)`,
   `CREATE INDEX IF NOT EXISTS idx_branches_menu_id ON branches(menu_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_branches_active ON branches(is_active)`,
+  `CREATE INDEX IF NOT EXISTS idx_delivery_zones_branch_id ON delivery_zones(branch_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_delivery_zones_active ON delivery_zones(is_active)`,
   `CREATE INDEX IF NOT EXISTS idx_images_menu_id ON images(menu_id)`,
   `CREATE INDEX IF NOT EXISTS idx_images_public_id ON images(public_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_menu_id ON orders(menu_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_branch_id ON orders(branch_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_delivery_zone_id ON orders(delivery_zone_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items(order_id)`,
@@ -478,8 +519,10 @@ const D1_COLUMN_MIGRATIONS: Record<string, Array<{ name: string; alterSql: strin
   ],
   branches: [
     { name: 'menu_id', alterSql: `ALTER TABLE branches ADD COLUMN menu_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'name', alterSql: `ALTER TABLE branches ADD COLUMN name TEXT NOT NULL DEFAULT ''` },
     { name: 'name_ar', alterSql: `ALTER TABLE branches ADD COLUMN name_ar TEXT DEFAULT ''` },
     { name: 'name_en', alterSql: `ALTER TABLE branches ADD COLUMN name_en TEXT DEFAULT ''` },
+    { name: 'address', alterSql: `ALTER TABLE branches ADD COLUMN address TEXT DEFAULT ''` },
     { name: 'address_ar', alterSql: `ALTER TABLE branches ADD COLUMN address_ar TEXT DEFAULT ''` },
     { name: 'address_en', alterSql: `ALTER TABLE branches ADD COLUMN address_en TEXT DEFAULT ''` },
     { name: 'phone', alterSql: `ALTER TABLE branches ADD COLUMN phone TEXT DEFAULT ''` },
@@ -488,7 +531,22 @@ const D1_COLUMN_MIGRATIONS: Record<string, Array<{ name: string; alterSql: strin
     { name: 'google_maps_url', alterSql: `ALTER TABLE branches ADD COLUMN google_maps_url TEXT DEFAULT ''` },
     { name: 'google_maps_embed_url', alterSql: `ALTER TABLE branches ADD COLUMN google_maps_embed_url TEXT DEFAULT ''` },
     { name: 'google_reviews_url', alterSql: `ALTER TABLE branches ADD COLUMN google_reviews_url TEXT DEFAULT ''` },
+    { name: 'latitude', alterSql: `ALTER TABLE branches ADD COLUMN latitude REAL` },
+    { name: 'longitude', alterSql: `ALTER TABLE branches ADD COLUMN longitude REAL` },
+    { name: 'is_active', alterSql: `ALTER TABLE branches ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1` },
     { name: 'sort_order', alterSql: `ALTER TABLE branches ADD COLUMN sort_order INTEGER DEFAULT 0` },
+    { name: 'created_at', alterSql: `ALTER TABLE branches ADD COLUMN created_at TEXT DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE branches ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  delivery_zones: [
+    { name: 'branch_id', alterSql: `ALTER TABLE delivery_zones ADD COLUMN branch_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'name', alterSql: `ALTER TABLE delivery_zones ADD COLUMN name TEXT NOT NULL DEFAULT ''` },
+    { name: 'delivery_fee', alterSql: `ALTER TABLE delivery_zones ADD COLUMN delivery_fee REAL NOT NULL DEFAULT 0` },
+    { name: 'estimated_minutes', alterSql: `ALTER TABLE delivery_zones ADD COLUMN estimated_minutes INTEGER NOT NULL DEFAULT 30` },
+    { name: 'is_active', alterSql: `ALTER TABLE delivery_zones ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1` },
+    { name: 'sort_order', alterSql: `ALTER TABLE delivery_zones ADD COLUMN sort_order INTEGER DEFAULT 0` },
+    { name: 'created_at', alterSql: `ALTER TABLE delivery_zones ADD COLUMN created_at TEXT DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE delivery_zones ADD COLUMN updated_at TEXT DEFAULT ''` },
   ],
   social_links: [
     { name: 'phone', alterSql: `ALTER TABLE social_links ADD COLUMN phone TEXT DEFAULT ''` },
@@ -540,6 +598,10 @@ const D1_COLUMN_MIGRATIONS: Record<string, Array<{ name: string; alterSql: strin
     { name: 'menu_id', alterSql: `ALTER TABLE orders ADD COLUMN menu_id TEXT NOT NULL DEFAULT ''` },
     { name: 'short_code', alterSql: `ALTER TABLE orders ADD COLUMN short_code TEXT NOT NULL DEFAULT ''` },
     { name: 'restaurant_name', alterSql: `ALTER TABLE orders ADD COLUMN restaurant_name TEXT NOT NULL DEFAULT ''` },
+    { name: 'branch_id', alterSql: `ALTER TABLE orders ADD COLUMN branch_id TEXT DEFAULT ''` },
+    { name: 'branch_name', alterSql: `ALTER TABLE orders ADD COLUMN branch_name TEXT DEFAULT ''` },
+    { name: 'delivery_zone_id', alterSql: `ALTER TABLE orders ADD COLUMN delivery_zone_id TEXT DEFAULT ''` },
+    { name: 'delivery_zone_name', alterSql: `ALTER TABLE orders ADD COLUMN delivery_zone_name TEXT DEFAULT ''` },
     { name: 'customer_name', alterSql: `ALTER TABLE orders ADD COLUMN customer_name TEXT NOT NULL DEFAULT ''` },
     { name: 'customer_phone', alterSql: `ALTER TABLE orders ADD COLUMN customer_phone TEXT NOT NULL DEFAULT ''` },
     { name: 'customer_address', alterSql: `ALTER TABLE orders ADD COLUMN customer_address TEXT DEFAULT ''` },
@@ -750,7 +812,9 @@ let schemaReadyFor: D1Database | null = null;
 let schemaInitPromise: Promise<void> | null = null;
 
 async function ensureSchemaAndSeed(env: CloudflareEnv): Promise<D1Database> {
-  const db = env.DB;
+  const db =
+    env.DB ||
+    (getD1Database(env as unknown as ServerCloudflareEnv) as unknown as D1Database | null);
   if (!db) {
     throw new Error('قاعدة البيانات Cloudflare D1 (الربط: DB) غير مربوطة في إعدادات Pages.');
   }
@@ -1337,7 +1401,19 @@ function splitSqlStatements(sqlText: string): string[] {
 }
 
 export async function onRequest(context: PagesEventContext): Promise<Response> {
-  const { request, env } = context;
+  const { request } = context;
+  const env: CloudflareEnv = context.env || {};
+  setCloudflareEnv(env as unknown as ServerCloudflareEnv);
+  setD1Database((env.DB as unknown as ServerD1Database) ?? null);
+  setR2Bucket((env.BUCKET as unknown as ServerR2Bucket) ?? null);
+
+  const d1Binding =
+    env.DB ||
+    (getD1Database(env as unknown as ServerCloudflareEnv) as unknown as D1Database | null);
+  const r2Binding =
+    env.BUCKET ||
+    (getR2Bucket(env as unknown as { BUCKET?: ServerR2Bucket }) as unknown as R2Bucket | null);
+
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
   const segments = url.pathname
@@ -1352,12 +1428,12 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
 
   // Health check (works even before DB is bound so diagnostics are crystal clear)
   if (method === 'GET' && p0 === 'health' && !p1) {
-    if (!env.DB) {
+    if (!d1Binding) {
       return jsonResponse({
         ok: false,
         dbMode: 'd1',
         d1Configured: false,
-        r2Configured: Boolean(env.BUCKET),
+        r2Configured: Boolean(r2Binding),
         error: 'Cloudflare D1 binding (DB) is missing',
       });
     }
@@ -1368,7 +1444,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         ok: true,
         dbMode: 'd1',
         d1Configured: true,
-        r2Configured: Boolean(env.BUCKET),
+        r2Configured: Boolean(r2Binding),
       });
     } catch (err: any) {
       return jsonResponse(
@@ -1376,7 +1452,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
           ok: false,
           dbMode: 'd1',
           d1Configured: true,
-          r2Configured: Boolean(env.BUCKET),
+          r2Configured: Boolean(r2Binding),
           error: err?.message || 'Cloudflare D1 error',
         },
         500
@@ -1391,11 +1467,11 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     if (!ALLOWED_FOLDERS.has(folder) || !filename) {
       return jsonResponse({ error: 'Invalid media path' }, 400);
     }
-    if (!env.BUCKET) {
+    if (!r2Binding) {
       return jsonResponse({ error: 'Cloudflare R2 binding (BUCKET) is not configured' }, 503);
     }
     const key = `${folder}/${filename}`;
-    const obj = await env.BUCKET.get(key);
+    const obj = await r2Binding.get(key);
     if (!obj) {
       return jsonResponse({ error: 'Media not found' }, 404);
     }
@@ -1612,7 +1688,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     if (method === 'POST' && p0 === 'media' && p1 === 'upload') {
       const denied = await requireAuth(request, db, env);
       if (denied) return denied;
-      if (!env.BUCKET) {
+      if (!r2Binding) {
         return jsonResponse(
           { ok: false, error: 'حاوية Cloudflare R2 (الربط: BUCKET) غير مربوطة في إعدادات Pages.' },
           503
@@ -1665,7 +1741,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       const key = `${folder}/${stem}-${Date.now()}-${randHex}.${ext}`;
       const contentType = mimeType === 'image/jpg' ? 'image/jpeg' : mimeType;
 
-      await env.BUCKET.put(key, bytes, {
+      await r2Binding.put(key, bytes, {
         httpMetadata: {
           contentType,
           cacheControl: 'public, max-age=31536000, immutable',
@@ -1692,14 +1768,14 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       if (!publicId) return jsonResponse({ error: 'public_id is required' }, 400);
       const res = await db.prepare(`DELETE FROM images WHERE public_id = ?`).bind(publicId).run();
       let r2Deleted = false;
-      if (env.BUCKET) {
+      if (r2Binding) {
         const cleanKey = publicId.replace(/^\/api\/files\//, '');
         const parts = cleanKey.split('/');
         if (parts.length === 2 && ALLOWED_FOLDERS.has(parts[0]) && sanitizeFilename(parts[1])) {
-          await env.BUCKET.delete(`${parts[0]}/${sanitizeFilename(parts[1])}`);
+          await r2Binding.delete(`${parts[0]}/${sanitizeFilename(parts[1])}`);
           r2Deleted = true;
         } else if (/^[a-zA-Z0-9._-]+$/.test(cleanKey) && !cleanKey.includes('..')) {
-          await env.BUCKET.delete(cleanKey);
+          await r2Binding.delete(cleanKey);
           r2Deleted = true;
         }
       }
@@ -2295,6 +2371,504 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       }
     }
 
+    // ── BRANCHES & DELIVERY ZONES ──────────────────────────────
+    const parseCoord = (raw: unknown, min: number, max: number): number | null | 'invalid' => {
+      if (raw === null || raw === undefined || String(raw).trim() === '') return null;
+      const num = Number(raw);
+      if (!Number.isFinite(num) || num < min || num > max) return 'invalid';
+      return num;
+    };
+
+    const mapBranchRow = (row: Record<string, unknown>) => ({
+      id: String(row.id || ''),
+      name: String(row.name || row.name_ar || row.name_en || ''),
+      address: String(row.address || row.address_ar || row.address_en || ''),
+      phone: String(row.phone || ''),
+      latitude:
+        row.latitude !== null && row.latitude !== undefined && row.latitude !== ''
+          ? Number(row.latitude)
+          : null,
+      longitude:
+        row.longitude !== null && row.longitude !== undefined && row.longitude !== ''
+          ? Number(row.longitude)
+          : null,
+      isActive: Number(row.is_active ?? 1) !== 0,
+      sortOrder: Number(row.sort_order || 0),
+      zonesCount: row.zones_count !== undefined ? Number(row.zones_count || 0) : undefined,
+      ordersCount: row.orders_count !== undefined ? Number(row.orders_count || 0) : undefined,
+      createdAt: String(row.created_at || ''),
+      updatedAt: String(row.updated_at || ''),
+    });
+
+    const mapZoneRow = (row: Record<string, unknown>) => ({
+      id: String(row.id || ''),
+      branchId: String(row.branch_id || ''),
+      name: String(row.name || ''),
+      deliveryFee: Math.max(0, Number(row.delivery_fee || 0)),
+      estimatedMinutes: Math.max(0, Math.round(Number(row.estimated_minutes || 0))),
+      isActive: Number(row.is_active ?? 1) !== 0,
+      sortOrder: Number(row.sort_order || 0),
+      createdAt: String(row.created_at || ''),
+      updatedAt: String(row.updated_at || ''),
+    });
+
+    if (p0 === 'delivery-options' && method === 'GET' && !p1) {
+      const [brRes, znRes] = await Promise.all([
+        db
+          .prepare(
+            `SELECT * FROM branches
+             WHERE (menu_id IS NULL OR menu_id = '') AND is_active = 1
+             ORDER BY sort_order ASC, created_at ASC`
+          )
+          .all<Record<string, unknown>>(),
+        db
+          .prepare(
+            `SELECT dz.* FROM delivery_zones dz
+             INNER JOIN branches b ON b.id = dz.branch_id
+             WHERE (b.menu_id IS NULL OR b.menu_id = '')
+               AND b.is_active = 1
+               AND dz.is_active = 1
+             ORDER BY dz.sort_order ASC, dz.created_at ASC`
+          )
+          .all<Record<string, unknown>>(),
+      ]);
+      return jsonResponse(
+        {
+          ok: true,
+          branches: (brRes.results || []).map(mapBranchRow),
+          zones: (znRes.results || []).map(mapZoneRow),
+        },
+        200,
+        NO_STORE_HEADERS
+      );
+    }
+
+    if (p0 === 'branches') {
+      const denied = await requireAuth(request, db, env);
+      if (denied) return denied;
+
+      if (method === 'GET' && !p1) {
+        const res = await db
+          .prepare(
+            `SELECT b.*,
+              (SELECT COUNT(*) FROM delivery_zones dz WHERE dz.branch_id = b.id) AS zones_count,
+              (SELECT COUNT(*) FROM orders o WHERE o.branch_id = b.id) AS orders_count
+             FROM branches b
+             WHERE (b.menu_id IS NULL OR b.menu_id = '')
+             ORDER BY b.sort_order ASC, b.created_at ASC`
+          )
+          .all<Record<string, unknown>>();
+        return jsonResponse(
+          { ok: true, branches: (res.results || []).map(mapBranchRow) },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      if (method === 'POST' && !p1) {
+        const body = await readJsonBody(request);
+        const name = String(body.name || '').trim();
+        const address = String(body.address || '').trim();
+        const phone = String(body.phone || '').trim();
+        const lat = parseCoord(body.latitude, -90, 90);
+        const lng = parseCoord(body.longitude, -180, 180);
+        if (!name) {
+          return jsonResponse({ ok: false, error: 'اسم الفرع مطلوب' }, 400);
+        }
+        if (lat === 'invalid' || lng === 'invalid') {
+          return jsonResponse({ ok: false, error: 'إحداثيات خط العرض أو الطول غير صالحة' }, 400);
+        }
+        if ((lat === null) !== (lng === null)) {
+          return jsonResponse(
+            { ok: false, error: 'يرجى إدخال خط العرض وخط الطول معاً أو تركهما فارغين' },
+            400
+          );
+        }
+        const now = new Date().toISOString();
+        const id = `br-${Date.now()}-${bytesToHex(crypto.getRandomValues(new Uint8Array(2)))}`;
+        const isActive = body.isActive === false ? 0 : 1;
+        const sortOrder = Number.isFinite(Number(body.sortOrder))
+          ? Math.round(Number(body.sortOrder))
+          : 0;
+
+        await db
+          .prepare(
+            `INSERT INTO branches (
+              id, menu_id, name, name_ar, name_en, address, address_ar, address_en,
+              phone, latitude, longitude, is_active, sort_order, created_at, updated_at
+            ) VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            id,
+            name,
+            name,
+            name,
+            address,
+            address,
+            address,
+            phone,
+            lat,
+            lng,
+            isActive,
+            sortOrder,
+            now,
+            now
+          )
+          .run();
+
+        const created = await db
+          .prepare(
+            `SELECT b.*, 0 AS zones_count, 0 AS orders_count FROM branches b WHERE b.id = ? LIMIT 1`
+          )
+          .bind(id)
+          .first<Record<string, unknown>>();
+        return jsonResponse(
+          { ok: true, branch: created ? mapBranchRow(created) : null },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      if (method === 'PUT' && p1 && !p2) {
+        const existing = await db
+          .prepare(
+            `SELECT id FROM branches WHERE id = ? AND (menu_id IS NULL OR menu_id = '') LIMIT 1`
+          )
+          .bind(p1)
+          .first<{ id?: string }>();
+        if (!existing?.id) {
+          return jsonResponse({ ok: false, error: 'الفرع غير موجود' }, 404);
+        }
+        const body = await readJsonBody(request);
+        const name = String(body.name || '').trim();
+        const address = String(body.address || '').trim();
+        const phone = String(body.phone || '').trim();
+        const lat = parseCoord(body.latitude, -90, 90);
+        const lng = parseCoord(body.longitude, -180, 180);
+        if (!name) {
+          return jsonResponse({ ok: false, error: 'اسم الفرع مطلوب' }, 400);
+        }
+        if (lat === 'invalid' || lng === 'invalid') {
+          return jsonResponse({ ok: false, error: 'إحداثيات خط العرض أو الطول غير صالحة' }, 400);
+        }
+        if ((lat === null) !== (lng === null)) {
+          return jsonResponse(
+            { ok: false, error: 'يرجى إدخال خط العرض وخط الطول معاً أو تركهما فارغين' },
+            400
+          );
+        }
+        const isActive = body.isActive === false ? 0 : 1;
+        const sortOrder = Number.isFinite(Number(body.sortOrder))
+          ? Math.round(Number(body.sortOrder))
+          : 0;
+        const now = new Date().toISOString();
+
+        await db
+          .prepare(
+            `UPDATE branches
+             SET name = ?, name_ar = ?, name_en = ?, address = ?, address_ar = ?, address_en = ?,
+                 phone = ?, latitude = ?, longitude = ?, is_active = ?, sort_order = ?, updated_at = ?
+             WHERE id = ?`
+          )
+          .bind(
+            name,
+            name,
+            name,
+            address,
+            address,
+            address,
+            phone,
+            lat,
+            lng,
+            isActive,
+            sortOrder,
+            now,
+            p1
+          )
+          .run();
+
+        const updated = await db
+          .prepare(
+            `SELECT b.*,
+              (SELECT COUNT(*) FROM delivery_zones dz WHERE dz.branch_id = b.id) AS zones_count,
+              (SELECT COUNT(*) FROM orders o WHERE o.branch_id = b.id) AS orders_count
+             FROM branches b WHERE b.id = ? LIMIT 1`
+          )
+          .bind(p1)
+          .first<Record<string, unknown>>();
+        return jsonResponse(
+          { ok: true, branch: updated ? mapBranchRow(updated) : null },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      if (method === 'PATCH' && p1 && p2 === 'toggle') {
+        const existing = await db
+          .prepare(
+            `SELECT id, is_active FROM branches WHERE id = ? AND (menu_id IS NULL OR menu_id = '') LIMIT 1`
+          )
+          .bind(p1)
+          .first<{ id?: string; is_active?: number }>();
+        if (!existing?.id) {
+          return jsonResponse({ ok: false, error: 'الفرع غير موجود' }, 404);
+        }
+        const body = await readJsonBody(request);
+        const nextActive =
+          typeof body.isActive === 'boolean'
+            ? body.isActive
+              ? 1
+              : 0
+            : Number(existing.is_active ?? 1) === 1
+            ? 0
+            : 1;
+        await db
+          .prepare(`UPDATE branches SET is_active = ?, updated_at = ? WHERE id = ?`)
+          .bind(nextActive, new Date().toISOString(), p1)
+          .run();
+
+        const updated = await db
+          .prepare(
+            `SELECT b.*,
+              (SELECT COUNT(*) FROM delivery_zones dz WHERE dz.branch_id = b.id) AS zones_count,
+              (SELECT COUNT(*) FROM orders o WHERE o.branch_id = b.id) AS orders_count
+             FROM branches b WHERE b.id = ? LIMIT 1`
+          )
+          .bind(p1)
+          .first<Record<string, unknown>>();
+        return jsonResponse(
+          { ok: true, branch: updated ? mapBranchRow(updated) : null },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      if (method === 'DELETE' && p1 && !p2) {
+        const existing = await db
+          .prepare(
+            `SELECT id FROM branches WHERE id = ? AND (menu_id IS NULL OR menu_id = '') LIMIT 1`
+          )
+          .bind(p1)
+          .first<{ id?: string }>();
+        if (!existing?.id) {
+          return jsonResponse({ ok: false, error: 'الفرع غير موجود' }, 404);
+        }
+        const zonesRow = await db
+          .prepare(`SELECT COUNT(*) AS cnt FROM delivery_zones WHERE branch_id = ?`)
+          .bind(p1)
+          .first<{ cnt?: number }>();
+        const ordersRow = await db
+          .prepare(`SELECT COUNT(*) AS cnt FROM orders WHERE branch_id = ?`)
+          .bind(p1)
+          .first<{ cnt?: number }>();
+        const zonesCount = Number(zonesRow?.cnt || 0);
+        const ordersCount = Number(ordersRow?.cnt || 0);
+        if (zonesCount > 0 || ordersCount > 0) {
+          return jsonResponse(
+            {
+              ok: false,
+              blocked: true,
+              zonesCount,
+              ordersCount,
+              error:
+                'لا يمكن حذف هذا الفرع لوجود مناطق توصيل أو طلبات مرتبطة به. يمكنك إيقاف الفرع بدلاً من حذفه.',
+            },
+            409
+          );
+        }
+        await db.prepare(`DELETE FROM branches WHERE id = ?`).bind(p1).run();
+        return jsonResponse({ ok: true }, 200, NO_STORE_HEADERS);
+      }
+    }
+
+    if (p0 === 'delivery-zones') {
+      const denied = await requireAuth(request, db, env);
+      if (denied) return denied;
+
+      if (method === 'GET' && !p1) {
+        const branchFilter = url.searchParams.get('branchId')?.trim() || '';
+        const res = branchFilter
+          ? await db
+              .prepare(
+                `SELECT * FROM delivery_zones WHERE branch_id = ? ORDER BY sort_order ASC, created_at ASC`
+              )
+              .bind(branchFilter)
+              .all<Record<string, unknown>>()
+          : await db
+              .prepare(`SELECT * FROM delivery_zones ORDER BY sort_order ASC, created_at ASC`)
+              .all<Record<string, unknown>>();
+        return jsonResponse(
+          { ok: true, zones: (res.results || []).map(mapZoneRow) },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      if (method === 'POST' && !p1) {
+        const body = await readJsonBody(request);
+        const branchId = String(body.branchId || '').trim();
+        const name = String(body.name || '').trim();
+        const deliveryFeeNum = Number(body.deliveryFee ?? 0);
+        const estMinutesNum = Number(body.estimatedMinutes ?? 30);
+
+        if (!branchId) {
+          return jsonResponse({ ok: false, error: 'يرجى اختيار الفرع التابع له المنطقة' }, 400);
+        }
+        const branchExists = await db
+          .prepare(
+            `SELECT id FROM branches WHERE id = ? AND (menu_id IS NULL OR menu_id = '') LIMIT 1`
+          )
+          .bind(branchId)
+          .first<{ id?: string }>();
+        if (!branchExists?.id) {
+          return jsonResponse({ ok: false, error: 'الفرع المختار غير موجود' }, 400);
+        }
+        if (!name) {
+          return jsonResponse({ ok: false, error: 'اسم منطقة التوصيل مطلوب' }, 400);
+        }
+        if (!Number.isFinite(deliveryFeeNum) || deliveryFeeNum < 0) {
+          return jsonResponse({ ok: false, error: 'سعر التوصيل غير صالح' }, 400);
+        }
+        if (!Number.isFinite(estMinutesNum) || estMinutesNum < 0) {
+          return jsonResponse({ ok: false, error: 'وقت التوصيل المتوقع غير صالح' }, 400);
+        }
+
+        const now = new Date().toISOString();
+        const id = `zone-${Date.now()}-${bytesToHex(crypto.getRandomValues(new Uint8Array(2)))}`;
+        const deliveryFee = Math.round(deliveryFeeNum * 100) / 100;
+        const estimatedMinutes = Math.round(estMinutesNum);
+        const isActive = body.isActive === false ? 0 : 1;
+        const sortOrder = Number.isFinite(Number(body.sortOrder))
+          ? Math.round(Number(body.sortOrder))
+          : 0;
+
+        await db
+          .prepare(
+            `INSERT INTO delivery_zones (
+              id, branch_id, name, delivery_fee, estimated_minutes, is_active, sort_order, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(id, branchId, name, deliveryFee, estimatedMinutes, isActive, sortOrder, now, now)
+          .run();
+
+        const created = await db
+          .prepare(`SELECT * FROM delivery_zones WHERE id = ? LIMIT 1`)
+          .bind(id)
+          .first<Record<string, unknown>>();
+        return jsonResponse(
+          { ok: true, zone: created ? mapZoneRow(created) : null },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      if (method === 'PUT' && p1 && !p2) {
+        const existing = await db
+          .prepare(`SELECT id FROM delivery_zones WHERE id = ? LIMIT 1`)
+          .bind(p1)
+          .first<{ id?: string }>();
+        if (!existing?.id) {
+          return jsonResponse({ ok: false, error: 'منطقة التوصيل غير موجودة' }, 404);
+        }
+        const body = await readJsonBody(request);
+        const branchId = String(body.branchId || '').trim();
+        const name = String(body.name || '').trim();
+        const deliveryFeeNum = Number(body.deliveryFee ?? 0);
+        const estMinutesNum = Number(body.estimatedMinutes ?? 30);
+
+        const branchExists = await db
+          .prepare(
+            `SELECT id FROM branches WHERE id = ? AND (menu_id IS NULL OR menu_id = '') LIMIT 1`
+          )
+          .bind(branchId)
+          .first<{ id?: string }>();
+        if (!branchExists?.id) {
+          return jsonResponse({ ok: false, error: 'الفرع المختار غير موجود' }, 400);
+        }
+        if (!name) {
+          return jsonResponse({ ok: false, error: 'اسم منطقة التوصيل مطلوب' }, 400);
+        }
+        if (!Number.isFinite(deliveryFeeNum) || deliveryFeeNum < 0) {
+          return jsonResponse({ ok: false, error: 'سعر التوصيل غير صالح' }, 400);
+        }
+        if (!Number.isFinite(estMinutesNum) || estMinutesNum < 0) {
+          return jsonResponse({ ok: false, error: 'وقت التوصيل المتوقع غير صالح' }, 400);
+        }
+
+        const deliveryFee = Math.round(deliveryFeeNum * 100) / 100;
+        const estimatedMinutes = Math.round(estMinutesNum);
+        const isActive = body.isActive === false ? 0 : 1;
+        const sortOrder = Number.isFinite(Number(body.sortOrder))
+          ? Math.round(Number(body.sortOrder))
+          : 0;
+        const now = new Date().toISOString();
+
+        await db
+          .prepare(
+            `UPDATE delivery_zones
+             SET branch_id = ?, name = ?, delivery_fee = ?, estimated_minutes = ?,
+                 is_active = ?, sort_order = ?, updated_at = ?
+             WHERE id = ?`
+          )
+          .bind(branchId, name, deliveryFee, estimatedMinutes, isActive, sortOrder, now, p1)
+          .run();
+
+        const updated = await db
+          .prepare(`SELECT * FROM delivery_zones WHERE id = ? LIMIT 1`)
+          .bind(p1)
+          .first<Record<string, unknown>>();
+        return jsonResponse(
+          { ok: true, zone: updated ? mapZoneRow(updated) : null },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      if (method === 'PATCH' && p1 && p2 === 'toggle') {
+        const existing = await db
+          .prepare(`SELECT id, is_active FROM delivery_zones WHERE id = ? LIMIT 1`)
+          .bind(p1)
+          .first<{ id?: string; is_active?: number }>();
+        if (!existing?.id) {
+          return jsonResponse({ ok: false, error: 'منطقة التوصيل غير موجودة' }, 404);
+        }
+        const body = await readJsonBody(request);
+        const nextActive =
+          typeof body.isActive === 'boolean'
+            ? body.isActive
+              ? 1
+              : 0
+            : Number(existing.is_active ?? 1) === 1
+            ? 0
+            : 1;
+        await db
+          .prepare(`UPDATE delivery_zones SET is_active = ?, updated_at = ? WHERE id = ?`)
+          .bind(nextActive, new Date().toISOString(), p1)
+          .run();
+
+        const updated = await db
+          .prepare(`SELECT * FROM delivery_zones WHERE id = ? LIMIT 1`)
+          .bind(p1)
+          .first<Record<string, unknown>>();
+        return jsonResponse(
+          { ok: true, zone: updated ? mapZoneRow(updated) : null },
+          200,
+          NO_STORE_HEADERS
+        );
+      }
+
+      if (method === 'DELETE' && p1 && !p2) {
+        const res = await db
+          .prepare(`DELETE FROM delivery_zones WHERE id = ?`)
+          .bind(p1)
+          .run();
+        if (Number(res.meta?.changes || 0) === 0) {
+          return jsonResponse({ ok: false, error: 'منطقة التوصيل غير موجودة' }, 404);
+        }
+        return jsonResponse({ ok: true }, 200, NO_STORE_HEADERS);
+      }
+    }
+
     // ── ORDERS ─────────────────────────────────────────────────
     if (p0 === 'orders') {
       if (method === 'POST' && !p1) {
@@ -2303,6 +2877,8 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         const customerPhone = String(body.customerPhone || '').trim();
         const customerAddress = String(body.customerAddress || '').trim();
         const orderType = body.orderType === 'pickup' ? 'pickup' : 'delivery';
+        const requestedBranchId = String(body.branchId || '').trim();
+        const requestedZoneId = String(body.deliveryZoneId || '').trim();
         const paymentMethod =
           body.paymentMethod === 'vodafone_cash' || body.paymentMethod === 'instapay'
             ? body.paymentMethod
@@ -2317,6 +2893,86 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         if (rawItems.length === 0) {
           return jsonResponse({ ok: false, error: 'Cart cannot be empty' }, 400);
         }
+
+        let resolvedBranchId = '';
+        let resolvedBranchName = '';
+        let resolvedZoneId = '';
+        let resolvedZoneName = '';
+        let serverDeliveryFee = 0;
+
+        if (orderType === 'delivery') {
+          if (!requestedBranchId || !requestedZoneId) {
+            return jsonResponse(
+              { ok: false, error: 'يرجى اختيار الفرع ومنطقة التوصيل أولاً' },
+              400
+            );
+          }
+          const branchRow = await db
+            .prepare(
+              `SELECT id, name, name_ar, name_en, is_active
+               FROM branches
+               WHERE id = ? AND (menu_id IS NULL OR menu_id = '')
+               LIMIT 1`
+            )
+            .bind(requestedBranchId)
+            .first<Record<string, unknown>>();
+          if (!branchRow || Number(branchRow.is_active ?? 1) === 0) {
+            return jsonResponse(
+              { ok: false, error: 'الفرع المختار غير متاح حالياً' },
+              400
+            );
+          }
+
+          const zoneRow = await db
+            .prepare(
+              `SELECT id, branch_id, name, delivery_fee, is_active
+               FROM delivery_zones
+               WHERE id = ?
+               LIMIT 1`
+            )
+            .bind(requestedZoneId)
+            .first<Record<string, unknown>>();
+          if (!zoneRow || Number(zoneRow.is_active ?? 1) === 0) {
+            return jsonResponse(
+              { ok: false, error: 'منطقة التوصيل المختارة غير متاحة حالياً' },
+              400
+            );
+          }
+          if (String(zoneRow.branch_id || '') !== String(branchRow.id || '')) {
+            return jsonResponse(
+              { ok: false, error: 'منطقة التوصيل المختارة لا تتبع هذا الفرع' },
+              400
+            );
+          }
+
+          resolvedBranchId = String(branchRow.id || '');
+          resolvedBranchName = String(
+            branchRow.name || branchRow.name_ar || branchRow.name_en || ''
+          );
+          resolvedZoneId = String(zoneRow.id || '');
+          resolvedZoneName = String(zoneRow.name || '');
+          serverDeliveryFee = Math.max(
+            0,
+            Math.round(Number(zoneRow.delivery_fee || 0) * 100) / 100
+          );
+        } else if (requestedBranchId) {
+          const branchRow = await db
+            .prepare(
+              `SELECT id, name, name_ar, name_en, is_active
+               FROM branches
+               WHERE id = ? AND (menu_id IS NULL OR menu_id = '')
+               LIMIT 1`
+            )
+            .bind(requestedBranchId)
+            .first<Record<string, unknown>>();
+          if (branchRow && Number(branchRow.is_active ?? 1) !== 0) {
+            resolvedBranchId = String(branchRow.id || '');
+            resolvedBranchName = String(
+              branchRow.name || branchRow.name_ar || branchRow.name_en || ''
+            );
+          }
+        }
+
         const items = rawItems.map((it: any) => {
           const qty = Math.max(1, Math.min(99, Math.round(Number(it?.quantity || 1))));
           const price = Math.max(0, Number(it?.unitPrice || 0));
@@ -2331,9 +2987,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
           };
         });
         const subtotal = items.reduce((sum: number, it: any) => sum + it.lineTotal, 0);
-        const deliveryFee =
-          orderType === 'delivery' ? Math.max(0, Number(body.deliveryFee || 0)) : 0;
-        const total = Math.round((subtotal + deliveryFee) * 100) / 100;
+        const total = Math.round((subtotal + serverDeliveryFee) * 100) / 100;
         const now = new Date().toISOString();
         const orderId = `ord-${Date.now()}-${bytesToHex(crypto.getRandomValues(new Uint8Array(2)))}`;
         const orderNumber = `ORD-${Date.now().toString().slice(-6)}`;
@@ -2349,6 +3003,10 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
           menuId: String(body.menuId || body.shortCode || 'menu'),
           shortCode: String(body.shortCode || body.menuId || 'menu'),
           restaurantName: String(body.restaurantName || 'Restaurant'),
+          branchId: resolvedBranchId,
+          branchName: resolvedBranchName,
+          deliveryZoneId: resolvedZoneId,
+          deliveryZoneName: resolvedZoneName,
           customerName: customerName.slice(0, 120),
           customerPhone: customerPhone.slice(0, 40),
           customerAddress: customerAddress.slice(0, 300),
@@ -2356,7 +3014,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
           paymentMethod,
           notes: String(body.notes || '').trim().slice(0, 400),
           subtotal,
-          deliveryFee,
+          deliveryFee: serverDeliveryFee,
           total,
           status: 'new',
           items,
@@ -2370,17 +3028,36 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
             .prepare(
               `INSERT INTO orders (
                 id, order_number, menu_id, short_code, restaurant_name,
+                branch_id, branch_name, delivery_zone_id, delivery_zone_name,
                 customer_name, customer_phone, customer_address,
                 order_type, payment_method, notes, subtotal, delivery_fee, total,
                 status, items_json, whatsapp_url, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             )
             .bind(
-              order.id, order.orderNumber, order.menuId, order.shortCode, order.restaurantName,
-              order.customerName, order.customerPhone, order.customerAddress,
-              order.orderType, order.paymentMethod, order.notes, order.subtotal,
-              order.deliveryFee, order.total, order.status, JSON.stringify(order.items),
-              order.whatsappUrl, order.createdAt, order.updatedAt
+              order.id,
+              order.orderNumber,
+              order.menuId,
+              order.shortCode,
+              order.restaurantName,
+              order.branchId,
+              order.branchName,
+              order.deliveryZoneId,
+              order.deliveryZoneName,
+              order.customerName,
+              order.customerPhone,
+              order.customerAddress,
+              order.orderType,
+              order.paymentMethod,
+              order.notes,
+              order.subtotal,
+              order.deliveryFee,
+              order.total,
+              order.status,
+              JSON.stringify(order.items),
+              order.whatsappUrl,
+              order.createdAt,
+              order.updatedAt
             ),
         ];
         items.forEach((it: any, i: number) => {
@@ -2416,6 +3093,10 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
             menuId: String(row.menu_id || ''),
             shortCode: String(row.short_code || ''),
             restaurantName: String(row.restaurant_name || ''),
+            branchId: String(row.branch_id || ''),
+            branchName: String(row.branch_name || ''),
+            deliveryZoneId: String(row.delivery_zone_id || ''),
+            deliveryZoneName: String(row.delivery_zone_name || ''),
             customerName: String(row.customer_name || ''),
             customerPhone: String(row.customer_phone || ''),
             customerAddress: String(row.customer_address || ''),

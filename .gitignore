@@ -8,5 +8,6 @@ coverage/
 .env*
 !.env.example
 .data/
+.local-dev/
 bun.lock
 bun.lockb

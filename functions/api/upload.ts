@@ -1,3 +1,15 @@
+import {
+  setCloudflareEnv,
+  setD1Database,
+  type CloudflareEnv as ServerCloudflareEnv,
+  type D1Database as ServerD1Database,
+} from '../../server/d1';
+import {
+  getR2Bucket,
+  setR2Bucket,
+  type R2Bucket as ServerR2Bucket,
+} from '../../server/r2';
+
 interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
   first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
@@ -207,14 +219,22 @@ async function requireAdminAuth(
   return Response.json({ error: 'Unauthorized: owner access required' }, { status: 401 });
 }
 
-export const onRequestPost = async ({
-  request,
-  env,
-}: PagesEventContext): Promise<Response> => {
+export const onRequestPost = async (
+  context: PagesEventContext
+): Promise<Response> => {
+  const { request } = context;
+  const env: CloudflareEnv = context.env || {};
+  setCloudflareEnv(env as unknown as ServerCloudflareEnv);
+  setD1Database((env.DB as unknown as ServerD1Database) ?? null);
+  setR2Bucket((env.BUCKET as unknown as ServerR2Bucket) ?? null);
+
   const denied = await requireAdminAuth(request, env);
   if (denied) return denied;
 
-  if (!env.BUCKET) {
+  const bucket =
+    env.BUCKET ||
+    (getR2Bucket(env as unknown as { BUCKET?: ServerR2Bucket }) as unknown as R2Bucket | null);
+  if (!bucket) {
     return Response.json(
       { error: 'Cloudflare R2 binding (BUCKET) is not configured' },
       { status: 503 }
@@ -272,7 +292,7 @@ export const onRequestPost = async ({
 
   const key = `${Date.now()}-${crypto.randomUUID()}.${ext}`;
 
-  await env.BUCKET.put(key, bytes, {
+  await bucket.put(key, bytes, {
     httpMetadata: {
       contentType,
       cacheControl: 'public, max-age=31536000, immutable',

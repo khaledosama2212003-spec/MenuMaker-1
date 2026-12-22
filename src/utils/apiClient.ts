@@ -1,4 +1,6 @@
 import {
+  BranchRecord,
+  DeliveryZoneRecord,
   MenuAnalyticsSummary,
   MenuData,
   MenuOrder,
@@ -580,13 +582,14 @@ export async function apiSubmitOrder(payload: {
   menuId: string;
   shortCode: string;
   restaurantName: string;
+  branchId?: string;
+  deliveryZoneId?: string;
   customerName: string;
   customerPhone: string;
   customerAddress: string;
   orderType: OrderType;
   paymentMethod: OrderPaymentMethod;
   notes: string;
-  deliveryFee: number;
   whatsappUrl: string;
   items: Array<{
     itemId: string;
@@ -610,6 +613,231 @@ export async function apiSubmitOrder(payload: {
     return { ok: true, order: data.order as MenuOrder };
   } catch (err: any) {
     return { ok: false, error: err?.message || 'Network error saving order' };
+  }
+}
+
+export async function apiFetchPublicDeliveryOptions(): Promise<{
+  branches: BranchRecord[];
+  zones: DeliveryZoneRecord[];
+}> {
+  try {
+    const res = await fetch(`/api/delivery-options?_t=${Date.now()}`, {
+      cache: 'no-store',
+    });
+    if (!res.ok) return { branches: [], zones: [] };
+    const data = await res.json();
+    return {
+      branches: Array.isArray(data?.branches) ? (data.branches as BranchRecord[]) : [],
+      zones: Array.isArray(data?.zones) ? (data.zones as DeliveryZoneRecord[]) : [],
+    };
+  } catch {
+    return { branches: [], zones: [] };
+  }
+}
+
+export async function apiFetchBranches(): Promise<BranchRecord[]> {
+  try {
+    const res = await fetch(`/api/branches?_t=${Date.now()}`, {
+      cache: 'no-store',
+      credentials: 'include',
+      headers: getAdminAuthHeaders(),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.branches) ? (data.branches as BranchRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function apiSaveBranch(
+  input: {
+    id?: string;
+    name: string;
+    address: string;
+    phone: string;
+    latitude: number | null;
+    longitude: number | null;
+    isActive: boolean;
+    sortOrder: number;
+  }
+): Promise<{ ok: boolean; branch?: BranchRecord; error?: string }> {
+  try {
+    const isEdit = Boolean(input.id);
+    const res = await fetch(
+      isEdit ? `/api/branches/${encodeURIComponent(input.id!)}` : '/api/branches',
+      {
+        method: isEdit ? 'PUT' : 'POST',
+        credentials: 'include',
+        headers: getAdminAuthHeaders({
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        }),
+        body: JSON.stringify(input),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error || 'تعذر حفظ الفرع' };
+    }
+    return { ok: true, branch: data.branch as BranchRecord };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطأ في الاتصال بالخادم' };
+  }
+}
+
+export async function apiToggleBranch(
+  id: string,
+  isActive?: boolean
+): Promise<{ ok: boolean; branch?: BranchRecord; error?: string }> {
+  try {
+    const res = await fetch(`/api/branches/${encodeURIComponent(id)}/toggle`, {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: getAdminAuthHeaders({
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      }),
+      body: JSON.stringify({ isActive }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error || 'تعذر تحديث حالة الفرع' };
+    }
+    return { ok: true, branch: data.branch as BranchRecord };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطأ في الاتصال بالخادم' };
+  }
+}
+
+export async function apiDeleteBranch(id: string): Promise<{
+  ok: boolean;
+  blocked?: boolean;
+  zonesCount?: number;
+  ordersCount?: number;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`/api/branches/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: getAdminAuthHeaders({
+        'X-Requested-With': 'XMLHttpRequest',
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        blocked: Boolean(data?.blocked),
+        zonesCount: data?.zonesCount,
+        ordersCount: data?.ordersCount,
+        error: data?.error || 'تعذر حذف الفرع',
+      };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطأ في الاتصال بالخادم' };
+  }
+}
+
+export async function apiFetchDeliveryZones(
+  branchId?: string
+): Promise<DeliveryZoneRecord[]> {
+  try {
+    const qs = branchId
+      ? `branchId=${encodeURIComponent(branchId)}&_t=${Date.now()}`
+      : `_t=${Date.now()}`;
+    const res = await fetch(`/api/delivery-zones?${qs}`, {
+      cache: 'no-store',
+      credentials: 'include',
+      headers: getAdminAuthHeaders(),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.zones) ? (data.zones as DeliveryZoneRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function apiSaveDeliveryZone(input: {
+  id?: string;
+  branchId: string;
+  name: string;
+  deliveryFee: number;
+  estimatedMinutes: number;
+  isActive: boolean;
+  sortOrder: number;
+}): Promise<{ ok: boolean; zone?: DeliveryZoneRecord; error?: string }> {
+  try {
+    const isEdit = Boolean(input.id);
+    const res = await fetch(
+      isEdit
+        ? `/api/delivery-zones/${encodeURIComponent(input.id!)}`
+        : '/api/delivery-zones',
+      {
+        method: isEdit ? 'PUT' : 'POST',
+        credentials: 'include',
+        headers: getAdminAuthHeaders({
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        }),
+        body: JSON.stringify(input),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error || 'تعذر حفظ منطقة التوصيل' };
+    }
+    return { ok: true, zone: data.zone as DeliveryZoneRecord };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطأ في الاتصال بالخادم' };
+  }
+}
+
+export async function apiToggleDeliveryZone(
+  id: string,
+  isActive?: boolean
+): Promise<{ ok: boolean; zone?: DeliveryZoneRecord; error?: string }> {
+  try {
+    const res = await fetch(`/api/delivery-zones/${encodeURIComponent(id)}/toggle`, {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: getAdminAuthHeaders({
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      }),
+      body: JSON.stringify({ isActive }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error || 'تعذر تحديث حالة المنطقة' };
+    }
+    return { ok: true, zone: data.zone as DeliveryZoneRecord };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطأ في الاتصال بالخادم' };
+  }
+}
+
+export async function apiDeleteDeliveryZone(
+  id: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await fetch(`/api/delivery-zones/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: getAdminAuthHeaders({
+        'X-Requested-With': 'XMLHttpRequest',
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error || 'تعذر حذف المنطقة' };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطأ في الاتصال بالخادم' };
   }
 }
 

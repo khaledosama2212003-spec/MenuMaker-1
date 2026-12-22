@@ -138,9 +138,11 @@ CREATE TABLE IF NOT EXISTS menu_items (
 
 CREATE TABLE IF NOT EXISTS branches (
   id TEXT PRIMARY KEY,
-  menu_id TEXT NOT NULL,
+  menu_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
   name_ar TEXT DEFAULT '',
   name_en TEXT DEFAULT '',
+  address TEXT DEFAULT '',
   address_ar TEXT DEFAULT '',
   address_en TEXT DEFAULT '',
   phone TEXT DEFAULT '',
@@ -149,7 +151,25 @@ CREATE TABLE IF NOT EXISTS branches (
   google_maps_url TEXT DEFAULT '',
   google_maps_embed_url TEXT DEFAULT '',
   google_reviews_url TEXT DEFAULT '',
-  sort_order INTEGER DEFAULT 0
+  latitude REAL,
+  longitude REAL,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  sort_order INTEGER DEFAULT 0,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS delivery_zones (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  delivery_fee REAL NOT NULL DEFAULT 0,
+  estimated_minutes INTEGER NOT NULL DEFAULT 30,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  sort_order INTEGER DEFAULT 0,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (branch_id) REFERENCES branches(id) ON DELETE RESTRICT
 );
 
 CREATE TABLE IF NOT EXISTS social_links (
@@ -215,6 +235,10 @@ CREATE TABLE IF NOT EXISTS orders (
   menu_id TEXT NOT NULL,
   short_code TEXT NOT NULL DEFAULT '',
   restaurant_name TEXT NOT NULL DEFAULT '',
+  branch_id TEXT DEFAULT '',
+  branch_name TEXT DEFAULT '',
+  delivery_zone_id TEXT DEFAULT '',
+  delivery_zone_name TEXT DEFAULT '',
   customer_name TEXT NOT NULL,
   customer_phone TEXT NOT NULL,
   customer_address TEXT DEFAULT '',
@@ -264,9 +288,14 @@ CREATE INDEX IF NOT EXISTS idx_menu_items_menu_id ON menu_items(menu_id);
 CREATE INDEX IF NOT EXISTS idx_menu_items_category_id ON menu_items(category_id);
 CREATE INDEX IF NOT EXISTS idx_menu_items_available ON menu_items(is_available);
 CREATE INDEX IF NOT EXISTS idx_branches_menu_id ON branches(menu_id);
+CREATE INDEX IF NOT EXISTS idx_branches_active ON branches(is_active);
+CREATE INDEX IF NOT EXISTS idx_delivery_zones_branch_id ON delivery_zones(branch_id);
+CREATE INDEX IF NOT EXISTS idx_delivery_zones_active ON delivery_zones(is_active);
 CREATE INDEX IF NOT EXISTS idx_images_menu_id ON images(menu_id);
 CREATE INDEX IF NOT EXISTS idx_images_public_id ON images(public_id);
 CREATE INDEX IF NOT EXISTS idx_orders_menu_id ON orders(menu_id);
+CREATE INDEX IF NOT EXISTS idx_orders_branch_id ON orders(branch_id);
+CREATE INDEX IF NOT EXISTS idx_orders_delivery_zone_id ON orders(delivery_zone_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at);
 CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items(order_id);

@@ -4,14 +4,23 @@ import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { createApiRouter } from './server/app.js';
+import { ensureD1Schema, getD1Database, setCloudflareEnv } from './server/d1.js';
+import { createLocalDevCloudflareEnv } from './server/localDev.js';
 
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
   const PORT = Number(process.env.PORT) || 3000;
 
+  let localEnv = undefined;
+  if (!getD1Database()) {
+    localEnv = await createLocalDevCloudflareEnv();
+    setCloudflareEnv(localEnv);
+    await ensureD1Schema(localEnv);
+  }
+
   // Mount REST API routes under /api
-  app.use('/api', createApiRouter());
+  app.use('/api', createApiRouter(localEnv));
 
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.resolve(process.cwd(), 'dist');

@@ -1,3 +1,9 @@
+import {
+  getR2Bucket,
+  setR2Bucket,
+  type R2Bucket as ServerR2Bucket,
+} from '../../../server/r2';
+
 interface R2HTTPMetadata {
   contentType?: string;
   cacheControl?: string;
@@ -29,11 +35,17 @@ const EXT_TO_MIME = new Map<string, string>([
   ['gif', 'image/gif'],
 ]);
 
-export const onRequestGet = async ({
-  params,
-  env,
-}: PagesEventContext): Promise<Response> => {
-  if (!env.BUCKET) {
+export const onRequestGet = async (
+  context: PagesEventContext
+): Promise<Response> => {
+  const { params } = context;
+  const env: CloudflareEnv = context.env || {};
+  setR2Bucket((env.BUCKET as unknown as ServerR2Bucket) ?? null);
+
+  const bucket =
+    env.BUCKET ||
+    (getR2Bucket(env as unknown as { BUCKET?: ServerR2Bucket }) as unknown as R2Bucket | null);
+  if (!bucket) {
     return Response.json(
       { error: 'Cloudflare R2 binding (BUCKET) is not configured' },
       { status: 503 }
@@ -54,7 +66,7 @@ export const onRequestGet = async ({
   }
 
   const key = parts.join('/');
-  const object = await env.BUCKET.get(key);
+  const object = await bucket.get(key);
   if (!object || !object.body) {
     return new Response('Not found', { status: 404 });
   }
