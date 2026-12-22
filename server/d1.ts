@@ -104,6 +104,14 @@ export const D1_SCHEMA_STATEMENTS = [
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
   )`,
+  `CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    token_hash TEXT UNIQUE NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
   `CREATE TABLE IF NOT EXISTS menus (
     id TEXT PRIMARY KEY,
     short_code TEXT UNIQUE NOT NULL,
@@ -153,10 +161,15 @@ export const D1_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS categories (
     id TEXT PRIMARY KEY,
     menu_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
     name_ar TEXT NOT NULL DEFAULT '',
     name_en TEXT NOT NULL DEFAULT '',
+    description TEXT DEFAULT '',
+    image_url TEXT DEFAULT '',
     sort_order INTEGER DEFAULT 0,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    is_active INTEGER DEFAULT 1,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
   )`,
   `CREATE TABLE IF NOT EXISTS products (
     id TEXT PRIMARY KEY,
@@ -175,7 +188,9 @@ export const D1_SCHEMA_STATEMENTS = [
     is_available INTEGER DEFAULT 1,
     is_enhanced INTEGER DEFAULT 0,
     sort_order INTEGER DEFAULT 0,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE CASCADE
   )`,
   `CREATE TABLE IF NOT EXISTS menu_items (
     id TEXT PRIMARY KEY,
@@ -194,7 +209,9 @@ export const D1_SCHEMA_STATEMENTS = [
     is_available INTEGER DEFAULT 1,
     is_enhanced INTEGER DEFAULT 0,
     sort_order INTEGER DEFAULT 0,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE CASCADE
   )`,
   `CREATE TABLE IF NOT EXISTS branches (
     id TEXT PRIMARY KEY,
@@ -292,9 +309,248 @@ export const D1_SCHEMA_STATEMENTS = [
     quantity INTEGER NOT NULL DEFAULT 1,
     unit_price REAL NOT NULL DEFAULT 0,
     notes TEXT DEFAULT '',
-    line_total REAL NOT NULL DEFAULT 0
+    line_total REAL NOT NULL DEFAULT 0,
+    FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE
   )`,
 ];
+
+export const D1_INDEX_STATEMENTS = [
+  `CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)`,
+  `CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)`,
+  `CREATE INDEX IF NOT EXISTS idx_admins_email ON admins(email)`,
+  `CREATE INDEX IF NOT EXISTS idx_admins_role ON admins(role)`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash)`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_menus_short_code ON menus(short_code)`,
+  `CREATE INDEX IF NOT EXISTS idx_menus_status ON menus(menu_status)`,
+  `CREATE INDEX IF NOT EXISTS idx_menus_deleted_at ON menus(deleted_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_categories_menu_id ON categories(menu_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_categories_sort_order ON categories(menu_id, sort_order)`,
+  `CREATE INDEX IF NOT EXISTS idx_products_menu_id ON products(menu_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_products_category_id ON products(category_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_products_available ON products(is_available)`,
+  `CREATE INDEX IF NOT EXISTS idx_menu_items_menu_id ON menu_items(menu_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_menu_items_category_id ON menu_items(category_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_menu_items_available ON menu_items(is_available)`,
+  `CREATE INDEX IF NOT EXISTS idx_branches_menu_id ON branches(menu_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_images_menu_id ON images(menu_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_images_public_id ON images(public_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_menu_id ON orders(menu_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items(order_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_order_items_item_id ON order_items(item_id)`,
+];
+
+const D1_COLUMN_MIGRATIONS: Record<string, Array<{ name: string; alterSql: string }>> = {
+  users: [
+    { name: 'email', alterSql: `ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''` },
+    { name: 'name', alterSql: `ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'` },
+    { name: 'role', alterSql: `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'` },
+    { name: 'password_hash', alterSql: `ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''` },
+    { name: 'created_at', alterSql: `ALTER TABLE users ADD COLUMN created_at TEXT DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE users ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  admins: [
+    { name: 'email', alterSql: `ALTER TABLE admins ADD COLUMN email TEXT NOT NULL DEFAULT ''` },
+    { name: 'name', alterSql: `ALTER TABLE admins ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'` },
+    { name: 'role', alterSql: `ALTER TABLE admins ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'` },
+    { name: 'password_hash', alterSql: `ALTER TABLE admins ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''` },
+    { name: 'created_at', alterSql: `ALTER TABLE admins ADD COLUMN created_at TEXT DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE admins ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  sessions: [
+    { name: 'user_id', alterSql: `ALTER TABLE sessions ADD COLUMN user_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'token_hash', alterSql: `ALTER TABLE sessions ADD COLUMN token_hash TEXT NOT NULL DEFAULT ''` },
+    { name: 'expires_at', alterSql: `ALTER TABLE sessions ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''` },
+    { name: 'created_at', alterSql: `ALTER TABLE sessions ADD COLUMN created_at TEXT DEFAULT ''` },
+  ],
+  menus: [
+    { name: 'short_code', alterSql: `ALTER TABLE menus ADD COLUMN short_code TEXT NOT NULL DEFAULT ''` },
+    { name: 'restaurant_type', alterSql: `ALTER TABLE menus ADD COLUMN restaurant_type TEXT DEFAULT 'restaurant'` },
+    { name: 'restaurant_name_ar', alterSql: `ALTER TABLE menus ADD COLUMN restaurant_name_ar TEXT NOT NULL DEFAULT ''` },
+    { name: 'restaurant_name_en', alterSql: `ALTER TABLE menus ADD COLUMN restaurant_name_en TEXT NOT NULL DEFAULT ''` },
+    { name: 'menu_language_mode', alterSql: `ALTER TABLE menus ADD COLUMN menu_language_mode TEXT DEFAULT 'both'` },
+    { name: 'phone', alterSql: `ALTER TABLE menus ADD COLUMN phone TEXT NOT NULL DEFAULT ''` },
+    { name: 'whatsapp_phone', alterSql: `ALTER TABLE menus ADD COLUMN whatsapp_phone TEXT DEFAULT ''` },
+    { name: 'phone2', alterSql: `ALTER TABLE menus ADD COLUMN phone2 TEXT DEFAULT ''` },
+    { name: 'phone3', alterSql: `ALTER TABLE menus ADD COLUMN phone3 TEXT DEFAULT ''` },
+    { name: 'phone4', alterSql: `ALTER TABLE menus ADD COLUMN phone4 TEXT DEFAULT ''` },
+    { name: 'address_ar', alterSql: `ALTER TABLE menus ADD COLUMN address_ar TEXT DEFAULT ''` },
+    { name: 'address_en', alterSql: `ALTER TABLE menus ADD COLUMN address_en TEXT DEFAULT ''` },
+    { name: 'welcome_ar', alterSql: `ALTER TABLE menus ADD COLUMN welcome_ar TEXT DEFAULT ''` },
+    { name: 'welcome_en', alterSql: `ALTER TABLE menus ADD COLUMN welcome_en TEXT DEFAULT ''` },
+    { name: 'show_welcome_phrase', alterSql: `ALTER TABLE menus ADD COLUMN show_welcome_phrase INTEGER DEFAULT 1` },
+    { name: 'open_time', alterSql: `ALTER TABLE menus ADD COLUMN open_time TEXT DEFAULT ''` },
+    { name: 'close_time', alterSql: `ALTER TABLE menus ADD COLUMN close_time TEXT DEFAULT ''` },
+    { name: 'has_delivery', alterSql: `ALTER TABLE menus ADD COLUMN has_delivery INTEGER DEFAULT 0` },
+    { name: 'has_takeaway', alterSql: `ALTER TABLE menus ADD COLUMN has_takeaway INTEGER DEFAULT 0` },
+    { name: 'has_dine_in', alterSql: `ALTER TABLE menus ADD COLUMN has_dine_in INTEGER DEFAULT 0` },
+    { name: 'min_order', alterSql: `ALTER TABLE menus ADD COLUMN min_order REAL DEFAULT 0` },
+    { name: 'delivery_fee', alterSql: `ALTER TABLE menus ADD COLUMN delivery_fee REAL DEFAULT 0` },
+    { name: 'logo_url', alterSql: `ALTER TABLE menus ADD COLUMN logo_url TEXT DEFAULT ''` },
+    { name: 'logo_public_id', alterSql: `ALTER TABLE menus ADD COLUMN logo_public_id TEXT DEFAULT ''` },
+    { name: 'keep_original_logo', alterSql: `ALTER TABLE menus ADD COLUMN keep_original_logo INTEGER DEFAULT 1` },
+    { name: 'brand_bg_image_url', alterSql: `ALTER TABLE menus ADD COLUMN brand_bg_image_url TEXT DEFAULT ''` },
+    { name: 'brand_bg_image_public_id', alterSql: `ALTER TABLE menus ADD COLUMN brand_bg_image_public_id TEXT DEFAULT ''` },
+    { name: 'menu_bg_mode', alterSql: `ALTER TABLE menus ADD COLUMN menu_bg_mode TEXT DEFAULT 'solid'` },
+    { name: 'menu_bg_image_url', alterSql: `ALTER TABLE menus ADD COLUMN menu_bg_image_url TEXT DEFAULT ''` },
+    { name: 'menu_bg_image_public_id', alterSql: `ALTER TABLE menus ADD COLUMN menu_bg_image_public_id TEXT DEFAULT ''` },
+    { name: 'menu_bg_color', alterSql: `ALTER TABLE menus ADD COLUMN menu_bg_color TEXT DEFAULT ''` },
+    { name: 'theme', alterSql: `ALTER TABLE menus ADD COLUMN theme TEXT DEFAULT 'black-gold'` },
+    { name: 'template_id', alterSql: `ALTER TABLE menus ADD COLUMN template_id TEXT DEFAULT ''` },
+    { name: 'template_settings', alterSql: `ALTER TABLE menus ADD COLUMN template_settings TEXT` },
+    { name: 'allow_customer_color_choice', alterSql: `ALTER TABLE menus ADD COLUMN allow_customer_color_choice INTEGER DEFAULT 0` },
+    { name: 'show_qr_code', alterSql: `ALTER TABLE menus ADD COLUMN show_qr_code INTEGER DEFAULT 0` },
+    { name: 'custom_domain', alterSql: `ALTER TABLE menus ADD COLUMN custom_domain TEXT DEFAULT ''` },
+    { name: 'is_active', alterSql: `ALTER TABLE menus ADD COLUMN is_active INTEGER DEFAULT 1` },
+    { name: 'menu_status', alterSql: `ALTER TABLE menus ADD COLUMN menu_status TEXT DEFAULT 'active'` },
+    { name: 'deleted_at', alterSql: `ALTER TABLE menus ADD COLUMN deleted_at INTEGER` },
+    { name: 'menu_data_json', alterSql: `ALTER TABLE menus ADD COLUMN menu_data_json TEXT` },
+    { name: 'created_at', alterSql: `ALTER TABLE menus ADD COLUMN created_at TEXT DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE menus ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  categories: [
+    { name: 'menu_id', alterSql: `ALTER TABLE categories ADD COLUMN menu_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'name', alterSql: `ALTER TABLE categories ADD COLUMN name TEXT NOT NULL DEFAULT ''` },
+    { name: 'name_ar', alterSql: `ALTER TABLE categories ADD COLUMN name_ar TEXT NOT NULL DEFAULT ''` },
+    { name: 'name_en', alterSql: `ALTER TABLE categories ADD COLUMN name_en TEXT NOT NULL DEFAULT ''` },
+    { name: 'description', alterSql: `ALTER TABLE categories ADD COLUMN description TEXT DEFAULT ''` },
+    { name: 'image_url', alterSql: `ALTER TABLE categories ADD COLUMN image_url TEXT DEFAULT ''` },
+    { name: 'sort_order', alterSql: `ALTER TABLE categories ADD COLUMN sort_order INTEGER DEFAULT 0` },
+    { name: 'is_active', alterSql: `ALTER TABLE categories ADD COLUMN is_active INTEGER DEFAULT 1` },
+    { name: 'created_at', alterSql: `ALTER TABLE categories ADD COLUMN created_at TEXT DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE categories ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  products: [
+    { name: 'menu_id', alterSql: `ALTER TABLE products ADD COLUMN menu_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'category_id', alterSql: `ALTER TABLE products ADD COLUMN category_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'name_ar', alterSql: `ALTER TABLE products ADD COLUMN name_ar TEXT NOT NULL DEFAULT ''` },
+    { name: 'name_en', alterSql: `ALTER TABLE products ADD COLUMN name_en TEXT NOT NULL DEFAULT ''` },
+    { name: 'desc_ar', alterSql: `ALTER TABLE products ADD COLUMN desc_ar TEXT DEFAULT ''` },
+    { name: 'desc_en', alterSql: `ALTER TABLE products ADD COLUMN desc_en TEXT DEFAULT ''` },
+    { name: 'price', alterSql: `ALTER TABLE products ADD COLUMN price REAL NOT NULL DEFAULT 0` },
+    { name: 'old_price', alterSql: `ALTER TABLE products ADD COLUMN old_price REAL` },
+    { name: 'image_url', alterSql: `ALTER TABLE products ADD COLUMN image_url TEXT DEFAULT ''` },
+    { name: 'image_public_id', alterSql: `ALTER TABLE products ADD COLUMN image_public_id TEXT DEFAULT ''` },
+    { name: 'is_best_seller', alterSql: `ALTER TABLE products ADD COLUMN is_best_seller INTEGER DEFAULT 0` },
+    { name: 'is_offer', alterSql: `ALTER TABLE products ADD COLUMN is_offer INTEGER DEFAULT 0` },
+    { name: 'is_available', alterSql: `ALTER TABLE products ADD COLUMN is_available INTEGER DEFAULT 1` },
+    { name: 'is_enhanced', alterSql: `ALTER TABLE products ADD COLUMN is_enhanced INTEGER DEFAULT 0` },
+    { name: 'sort_order', alterSql: `ALTER TABLE products ADD COLUMN sort_order INTEGER DEFAULT 0` },
+    { name: 'created_at', alterSql: `ALTER TABLE products ADD COLUMN created_at TEXT DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE products ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  menu_items: [
+    { name: 'menu_id', alterSql: `ALTER TABLE menu_items ADD COLUMN menu_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'category_id', alterSql: `ALTER TABLE menu_items ADD COLUMN category_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'name_ar', alterSql: `ALTER TABLE menu_items ADD COLUMN name_ar TEXT NOT NULL DEFAULT ''` },
+    { name: 'name_en', alterSql: `ALTER TABLE menu_items ADD COLUMN name_en TEXT NOT NULL DEFAULT ''` },
+    { name: 'desc_ar', alterSql: `ALTER TABLE menu_items ADD COLUMN desc_ar TEXT DEFAULT ''` },
+    { name: 'desc_en', alterSql: `ALTER TABLE menu_items ADD COLUMN desc_en TEXT DEFAULT ''` },
+    { name: 'price', alterSql: `ALTER TABLE menu_items ADD COLUMN price REAL NOT NULL DEFAULT 0` },
+    { name: 'old_price', alterSql: `ALTER TABLE menu_items ADD COLUMN old_price REAL` },
+    { name: 'image_url', alterSql: `ALTER TABLE menu_items ADD COLUMN image_url TEXT DEFAULT ''` },
+    { name: 'image_public_id', alterSql: `ALTER TABLE menu_items ADD COLUMN image_public_id TEXT DEFAULT ''` },
+    { name: 'is_best_seller', alterSql: `ALTER TABLE menu_items ADD COLUMN is_best_seller INTEGER DEFAULT 0` },
+    { name: 'is_offer', alterSql: `ALTER TABLE menu_items ADD COLUMN is_offer INTEGER DEFAULT 0` },
+    { name: 'is_available', alterSql: `ALTER TABLE menu_items ADD COLUMN is_available INTEGER DEFAULT 1` },
+    { name: 'is_enhanced', alterSql: `ALTER TABLE menu_items ADD COLUMN is_enhanced INTEGER DEFAULT 0` },
+    { name: 'sort_order', alterSql: `ALTER TABLE menu_items ADD COLUMN sort_order INTEGER DEFAULT 0` },
+    { name: 'created_at', alterSql: `ALTER TABLE menu_items ADD COLUMN created_at TEXT DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE menu_items ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  branches: [
+    { name: 'menu_id', alterSql: `ALTER TABLE branches ADD COLUMN menu_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'name_ar', alterSql: `ALTER TABLE branches ADD COLUMN name_ar TEXT DEFAULT ''` },
+    { name: 'name_en', alterSql: `ALTER TABLE branches ADD COLUMN name_en TEXT DEFAULT ''` },
+    { name: 'address_ar', alterSql: `ALTER TABLE branches ADD COLUMN address_ar TEXT DEFAULT ''` },
+    { name: 'address_en', alterSql: `ALTER TABLE branches ADD COLUMN address_en TEXT DEFAULT ''` },
+    { name: 'phone', alterSql: `ALTER TABLE branches ADD COLUMN phone TEXT DEFAULT ''` },
+    { name: 'whatsapp', alterSql: `ALTER TABLE branches ADD COLUMN whatsapp TEXT DEFAULT ''` },
+    { name: 'working_hours', alterSql: `ALTER TABLE branches ADD COLUMN working_hours TEXT DEFAULT ''` },
+    { name: 'google_maps_url', alterSql: `ALTER TABLE branches ADD COLUMN google_maps_url TEXT DEFAULT ''` },
+    { name: 'google_maps_embed_url', alterSql: `ALTER TABLE branches ADD COLUMN google_maps_embed_url TEXT DEFAULT ''` },
+    { name: 'google_reviews_url', alterSql: `ALTER TABLE branches ADD COLUMN google_reviews_url TEXT DEFAULT ''` },
+    { name: 'sort_order', alterSql: `ALTER TABLE branches ADD COLUMN sort_order INTEGER DEFAULT 0` },
+  ],
+  social_links: [
+    { name: 'phone', alterSql: `ALTER TABLE social_links ADD COLUMN phone TEXT DEFAULT ''` },
+    { name: 'show_phone', alterSql: `ALTER TABLE social_links ADD COLUMN show_phone INTEGER DEFAULT 1` },
+    { name: 'whatsapp_number', alterSql: `ALTER TABLE social_links ADD COLUMN whatsapp_number TEXT DEFAULT ''` },
+    { name: 'whatsapp_link', alterSql: `ALTER TABLE social_links ADD COLUMN whatsapp_link TEXT DEFAULT ''` },
+    { name: 'show_whatsapp', alterSql: `ALTER TABLE social_links ADD COLUMN show_whatsapp INTEGER DEFAULT 1` },
+    { name: 'instagram_link', alterSql: `ALTER TABLE social_links ADD COLUMN instagram_link TEXT DEFAULT ''` },
+    { name: 'show_instagram', alterSql: `ALTER TABLE social_links ADD COLUMN show_instagram INTEGER DEFAULT 1` },
+    { name: 'tiktok_link', alterSql: `ALTER TABLE social_links ADD COLUMN tiktok_link TEXT DEFAULT ''` },
+    { name: 'show_tiktok', alterSql: `ALTER TABLE social_links ADD COLUMN show_tiktok INTEGER DEFAULT 1` },
+    { name: 'facebook_link', alterSql: `ALTER TABLE social_links ADD COLUMN facebook_link TEXT DEFAULT ''` },
+    { name: 'show_facebook', alterSql: `ALTER TABLE social_links ADD COLUMN show_facebook INTEGER DEFAULT 1` },
+    { name: 'updated_at', alterSql: `ALTER TABLE social_links ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  template_settings: [
+    { name: 'colors', alterSql: `ALTER TABLE template_settings ADD COLUMN colors TEXT NOT NULL DEFAULT '{}'` },
+    { name: 'fonts', alterSql: `ALTER TABLE template_settings ADD COLUMN fonts TEXT NOT NULL DEFAULT '{}'` },
+    { name: 'design', alterSql: `ALTER TABLE template_settings ADD COLUMN design TEXT NOT NULL DEFAULT '{}'` },
+    { name: 'layout_order', alterSql: `ALTER TABLE template_settings ADD COLUMN layout_order TEXT NOT NULL DEFAULT '[]'` },
+    { name: 'backgrounds', alterSql: `ALTER TABLE template_settings ADD COLUMN backgrounds TEXT NOT NULL DEFAULT '{}'` },
+    { name: 'updated_at', alterSql: `ALTER TABLE template_settings ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  images: [
+    { name: 'menu_id', alterSql: `ALTER TABLE images ADD COLUMN menu_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'entity_type', alterSql: `ALTER TABLE images ADD COLUMN entity_type TEXT NOT NULL DEFAULT 'product'` },
+    { name: 'entity_id', alterSql: `ALTER TABLE images ADD COLUMN entity_id TEXT DEFAULT ''` },
+    { name: 'folder', alterSql: `ALTER TABLE images ADD COLUMN folder TEXT NOT NULL DEFAULT 'products'` },
+    { name: 'secure_url', alterSql: `ALTER TABLE images ADD COLUMN secure_url TEXT NOT NULL DEFAULT ''` },
+    { name: 'public_id', alterSql: `ALTER TABLE images ADD COLUMN public_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'caption', alterSql: `ALTER TABLE images ADD COLUMN caption TEXT DEFAULT ''` },
+    { name: 'slot', alterSql: `ALTER TABLE images ADD COLUMN slot INTEGER` },
+    { name: 'created_at', alterSql: `ALTER TABLE images ADD COLUMN created_at TEXT DEFAULT ''` },
+  ],
+  settings: [
+    { name: 'value', alterSql: `ALTER TABLE settings ADD COLUMN value TEXT NOT NULL DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE settings ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  site_settings: [
+    { name: 'value', alterSql: `ALTER TABLE site_settings ADD COLUMN value TEXT NOT NULL DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE site_settings ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  admin_credentials: [
+    { name: 'value', alterSql: `ALTER TABLE admin_credentials ADD COLUMN value TEXT NOT NULL DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE admin_credentials ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  orders: [
+    { name: 'order_number', alterSql: `ALTER TABLE orders ADD COLUMN order_number TEXT NOT NULL DEFAULT ''` },
+    { name: 'menu_id', alterSql: `ALTER TABLE orders ADD COLUMN menu_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'short_code', alterSql: `ALTER TABLE orders ADD COLUMN short_code TEXT NOT NULL DEFAULT ''` },
+    { name: 'restaurant_name', alterSql: `ALTER TABLE orders ADD COLUMN restaurant_name TEXT NOT NULL DEFAULT ''` },
+    { name: 'customer_name', alterSql: `ALTER TABLE orders ADD COLUMN customer_name TEXT NOT NULL DEFAULT ''` },
+    { name: 'customer_phone', alterSql: `ALTER TABLE orders ADD COLUMN customer_phone TEXT NOT NULL DEFAULT ''` },
+    { name: 'customer_address', alterSql: `ALTER TABLE orders ADD COLUMN customer_address TEXT DEFAULT ''` },
+    { name: 'order_type', alterSql: `ALTER TABLE orders ADD COLUMN order_type TEXT NOT NULL DEFAULT 'delivery'` },
+    { name: 'payment_method', alterSql: `ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'cash'` },
+    { name: 'notes', alterSql: `ALTER TABLE orders ADD COLUMN notes TEXT DEFAULT ''` },
+    { name: 'subtotal', alterSql: `ALTER TABLE orders ADD COLUMN subtotal REAL NOT NULL DEFAULT 0` },
+    { name: 'delivery_fee', alterSql: `ALTER TABLE orders ADD COLUMN delivery_fee REAL NOT NULL DEFAULT 0` },
+    { name: 'total', alterSql: `ALTER TABLE orders ADD COLUMN total REAL NOT NULL DEFAULT 0` },
+    { name: 'status', alterSql: `ALTER TABLE orders ADD COLUMN status TEXT NOT NULL DEFAULT 'new'` },
+    { name: 'items_json', alterSql: `ALTER TABLE orders ADD COLUMN items_json TEXT NOT NULL DEFAULT '[]'` },
+    { name: 'whatsapp_url', alterSql: `ALTER TABLE orders ADD COLUMN whatsapp_url TEXT DEFAULT ''` },
+    { name: 'created_at', alterSql: `ALTER TABLE orders ADD COLUMN created_at TEXT DEFAULT ''` },
+    { name: 'updated_at', alterSql: `ALTER TABLE orders ADD COLUMN updated_at TEXT DEFAULT ''` },
+  ],
+  order_items: [
+    { name: 'order_id', alterSql: `ALTER TABLE order_items ADD COLUMN order_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'item_id', alterSql: `ALTER TABLE order_items ADD COLUMN item_id TEXT NOT NULL DEFAULT ''` },
+    { name: 'name_ar', alterSql: `ALTER TABLE order_items ADD COLUMN name_ar TEXT NOT NULL DEFAULT ''` },
+    { name: 'name_en', alterSql: `ALTER TABLE order_items ADD COLUMN name_en TEXT NOT NULL DEFAULT ''` },
+    { name: 'quantity', alterSql: `ALTER TABLE order_items ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1` },
+    { name: 'unit_price', alterSql: `ALTER TABLE order_items ADD COLUMN unit_price REAL NOT NULL DEFAULT 0` },
+    { name: 'notes', alterSql: `ALTER TABLE order_items ADD COLUMN notes TEXT DEFAULT ''` },
+    { name: 'line_total', alterSql: `ALTER TABLE order_items ADD COLUMN line_total REAL NOT NULL DEFAULT 0` },
+  ],
+};
 
 async function seedPrimaryOwnerIfNeeded(
   db: D1Database,
@@ -467,7 +723,7 @@ export async function ensureD1Schema(
           await db.prepare(stmt).run();
         }
         const ensureColumns = async (
-          tableName: 'users' | 'admins' | 'menus',
+          tableName: string,
           columns: Array<{ name: string; alterSql: string }>
         ) => {
           try {
@@ -487,58 +743,13 @@ export async function ensureD1Schema(
           }
         };
 
-        await ensureColumns('users', [
-          {
-            name: 'name',
-            alterSql: `ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
-          },
-          {
-            name: 'role',
-            alterSql: `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
-          },
-          {
-            name: 'password_hash',
-            alterSql: `ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
-          },
-          {
-            name: 'created_at',
-            alterSql: `ALTER TABLE users ADD COLUMN created_at TEXT DEFAULT ''`,
-          },
-          {
-            name: 'updated_at',
-            alterSql: `ALTER TABLE users ADD COLUMN updated_at TEXT DEFAULT ''`,
-          },
-        ]);
+        for (const [tableName, columns] of Object.entries(D1_COLUMN_MIGRATIONS)) {
+          await ensureColumns(tableName, columns);
+        }
 
-        await ensureColumns('admins', [
-          {
-            name: 'name',
-            alterSql: `ALTER TABLE admins ADD COLUMN name TEXT NOT NULL DEFAULT 'Admin'`,
-          },
-          {
-            name: 'role',
-            alterSql: `ALTER TABLE admins ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'`,
-          },
-          {
-            name: 'password_hash',
-            alterSql: `ALTER TABLE admins ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
-          },
-          {
-            name: 'created_at',
-            alterSql: `ALTER TABLE admins ADD COLUMN created_at TEXT DEFAULT ''`,
-          },
-          {
-            name: 'updated_at',
-            alterSql: `ALTER TABLE admins ADD COLUMN updated_at TEXT DEFAULT ''`,
-          },
-        ]);
-
-        await ensureColumns('menus', [
-          {
-            name: 'menu_status',
-            alterSql: `ALTER TABLE menus ADD COLUMN menu_status TEXT DEFAULT 'active'`,
-          },
-        ]);
+        for (const idxStmt of D1_INDEX_STATEMENTS) {
+          await db.prepare(idxStmt).run();
+        }
 
         await seedPrimaryOwnerIfNeeded(db, env);
         d1SchemaReady = true;
